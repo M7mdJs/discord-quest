@@ -30,6 +30,7 @@ const SUPPORTED_TASKS: &[&str] = &[
 enum Tab {
     All,
     Accepted,
+    Video,
     Completed,
 }
 
@@ -269,7 +270,13 @@ fn parse_quests(raw: Vec<Value>) -> Vec<QuestItem> {
             .as_str()
             .or_else(|| q["config"]["assets"]["hero"].as_str())
             .or_else(|| q["config"]["assets"]["logotype"].as_str())
-            .map(|asset| format!("https://cdn.discordapp.com/quests/{id}/{asset}?format=png&width=128&height=128"));
+            .map(|asset| {
+                if asset.starts_with("http") {
+                    asset.to_string()
+                } else {
+                    format!("https://cdn.discordapp.com/quests/{id}/{asset}")
+                }
+            });
 
         out.push(QuestItem {
             id,
@@ -509,7 +516,9 @@ impl eframe::App for QuestApp {
                     } else {
                         ("Idle", Color32::from_rgb(128, 132, 142))
                     };
-                    ui.label(RichText::new(format!("● {label}")).color(color).small());
+                    ui.label(RichText::new(label).color(color).small().strong());
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, color);
                 });
             });
             ui.add_space(8.0);
@@ -559,20 +568,24 @@ impl eframe::App for QuestApp {
 
             let all_count = quests.len();
             let acc_count = quests.iter().filter(|q| q.enrolled && !q.completed && !q.expired).count();
+            let vid_count = quests.iter().filter(|q| q.task == "WATCH_VIDEO" || q.task == "WATCH_VIDEO_ON_MOBILE").count();
             let comp_count = quests.iter().filter(|q| q.completed).count();
 
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::All, format!("All ({all_count})"));
                 ui.selectable_value(&mut self.tab, Tab::Accepted, format!("Accepted ({acc_count})"));
+                ui.selectable_value(&mut self.tab, Tab::Video, format!("Video ({vid_count})"));
                 ui.selectable_value(&mut self.tab, Tab::Completed, format!("Completed ({comp_count})"));
             });
             ui.separator();
 
-            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+            let list_height = (ui.available_height() - 145.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
                 for q in quests {
                     let show = match self.tab {
                         Tab::All => true,
                         Tab::Accepted => q.enrolled && !q.completed && !q.expired,
+                        Tab::Video => q.task == "WATCH_VIDEO" || q.task == "WATCH_VIDEO_ON_MOBILE",
                         Tab::Completed => q.completed,
                     };
                     if !show {
@@ -636,7 +649,8 @@ impl eframe::App for QuestApp {
                 .rounding(Rounding::same(6.0))
                 .inner_margin(8.0)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(100.0).stick_to_bottom(true).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(95.0).stick_to_bottom(true).show(ui, |ui| {
                         for line in logs {
                             ui.label(RichText::new(line).monospace().small().color(Color32::from_rgb(181, 186, 193)));
                         }
