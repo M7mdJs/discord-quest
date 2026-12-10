@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -139,23 +140,27 @@ fn dpapi_decrypt_b64(encrypted_b64: &str) -> Option<Vec<u8>> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let script = "Add-Type -AssemblyName System.Security; \
-        $in=[Convert]::FromBase64String($args[0]); \
+        $raw=[Console]::In.ReadToEnd().Trim(); \
+        $in=[Convert]::FromBase64String($raw); \
         $out=[System.Security.Cryptography.ProtectedData]::Unprotect($in,$null,'CurrentUser'); \
         [Convert]::ToBase64String($out)";
 
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-            encrypted_b64,
-        ])
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .ok()?;
 
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(encrypted_b64.as_bytes()).is_err() {
+            return None;
+        }
+    }
+
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
