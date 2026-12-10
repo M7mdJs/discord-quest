@@ -45,6 +45,81 @@ impl QuestStatus {
             Self::Available => "Available",
         }
     }
+
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::Accepted => 0,
+            Self::Available => 1,
+            Self::Completed => 2,
+            Self::Expired => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestKind {
+    Video,
+    Game,
+    Stream,
+    Activity,
+    Other,
+}
+
+impl QuestKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "VIDEO",
+            Self::Game => "GAME",
+            Self::Stream => "STREAM",
+            Self::Activity => "ACTIVITY",
+            Self::Other => "OTHER",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    All,
+    Accepted,
+    Video,
+    Available,
+    Completed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeFilter {
+    All,
+    Video,
+    Game,
+}
+
+impl TypeFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Types",
+            Self::Video => "Video Only",
+            Self::Game => "Game Only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    ActiveFirst,
+    ProgressDesc,
+    ShortestFirst,
+    NameAsc,
+}
+
+impl SortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActiveFirst => "Active First",
+            Self::ProgressDesc => "Progress %",
+            Self::ShortestFirst => "Shortest",
+            Self::NameAsc => "Name A-Z",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -61,13 +136,89 @@ pub struct QuestItem {
 }
 
 impl QuestItem {
+    pub fn kind(&self) -> QuestKind {
+        if self.task.starts_with("WATCH_VIDEO") {
+            QuestKind::Video
+        } else if self.task == "PLAY_ON_DESKTOP" {
+            QuestKind::Game
+        } else if self.task == "STREAM_ON_DESKTOP" {
+            QuestKind::Stream
+        } else if self.task == "PLAY_ACTIVITY" {
+            QuestKind::Activity
+        } else {
+            QuestKind::Other
+        }
+    }
+
     pub fn is_video(&self) -> bool {
-        self.task.starts_with("WATCH_VIDEO")
+        self.kind() == QuestKind::Video
     }
 
     pub fn is_runnable(&self) -> bool {
         self.status == QuestStatus::Accepted
     }
+
+    pub fn progress_ratio(&self) -> f32 {
+        if self.needed <= 0 {
+            0.0
+        } else {
+            (self.done as f32 / self.needed as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+pub fn filter_and_sort_indices(
+    quests: &[QuestItem],
+    tab: Tab,
+    type_filter: TypeFilter,
+    sort_mode: SortMode,
+    search: &str,
+) -> Vec<usize> {
+    let query = search.trim().to_lowercase();
+    let mut indices: Vec<usize> = quests
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| {
+            let tab_match = match tab {
+                Tab::All => true,
+                Tab::Accepted => q.status == QuestStatus::Accepted,
+                Tab::Video => q.is_video(),
+                Tab::Available => q.status == QuestStatus::Available,
+                Tab::Completed => q.status == QuestStatus::Completed,
+            };
+            let kind_match = match type_filter {
+                TypeFilter::All => true,
+                TypeFilter::Video => q.kind() == QuestKind::Video,
+                TypeFilter::Game => q.kind() == QuestKind::Game,
+            };
+            let search_match = query.is_empty() || q.name.to_lowercase().contains(&query);
+            tab_match && kind_match && search_match
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    indices.sort_by(|&a, &b| {
+        let qa = &quests[a];
+        let qb = &quests[b];
+        match sort_mode {
+            SortMode::ActiveFirst => qa
+                .status
+                .sort_rank()
+                .cmp(&qb.status.sort_rank())
+                .then_with(|| qa.name.to_lowercase().cmp(&qb.name.to_lowercase())),
+            SortMode::ProgressDesc => qb
+                .progress_ratio()
+                .total_cmp(&qa.progress_ratio())
+                .then_with(|| qa.status.sort_rank().cmp(&qb.status.sort_rank())),
+            SortMode::ShortestFirst => qa
+                .needed
+                .cmp(&qb.needed)
+                .then_with(|| qa.name.to_lowercase().cmp(&qb.name.to_lowercase())),
+            SortMode::NameAsc => qa.name.to_lowercase().cmp(&qb.name.to_lowercase()),
+        }
+    });
+
+    indices
 }
 
 pub struct DecodedImage {
@@ -574,6 +725,7 @@ fn subsec_jitter() -> f64 {
 pub fn spawn_run_quest(
     token: String,
     quest: QuestItem,
+    video_speed: u32,
     stop_flag: Arc<AtomicBool>,
     tx: Sender<BgEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -591,6 +743,7 @@ pub fn spawn_run_quest(
 
         let mut done = quest.done;
         let needed = quest.needed;
+        let clamped_speed = i64::from(video_speed.clamp(1, 5));
         send_event(
             &tx,
             notify.as_ref(),
@@ -599,8 +752,8 @@ pub fn spawn_run_quest(
 
         match quest.task.as_str() {
             "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
-                let speed = 15_i64;
                 let wait_secs = 4_u64;
+                let speed = 4_i64 * clamped_speed;
                 let mut completed = false;
                 loop {
                     if sleep_interruptible(wait_secs, &stop_flag) {
@@ -967,5 +1120,52 @@ mod tests {
     fn rejects_empty_or_invalid_token() {
         assert!(build_client("").is_err());
         assert!(build_client("bad\ntoken").is_err());
+    }
+
+    #[test]
+    fn filters_and_sorts_by_kind_and_mode() {
+        let quests = vec![
+            QuestItem {
+                id: "1".into(),
+                name: "Zeta Game".into(),
+                status: QuestStatus::Completed,
+                task: "PLAY_ON_DESKTOP".into(),
+                done: 900,
+                needed: 900,
+                app_id: None,
+                image_url: None,
+                reward_label: None,
+            },
+            QuestItem {
+                id: "2".into(),
+                name: "Alpha Video".into(),
+                status: QuestStatus::Accepted,
+                task: "WATCH_VIDEO".into(),
+                done: 20,
+                needed: 60,
+                app_id: None,
+                image_url: None,
+                reward_label: None,
+            },
+        ];
+
+        let video_only =
+            filter_and_sort_indices(&quests, Tab::All, TypeFilter::Video, SortMode::NameAsc, "");
+        assert_eq!(video_only, vec![1]);
+
+        let active_first = filter_and_sort_indices(
+            &quests,
+            Tab::All,
+            TypeFilter::All,
+            SortMode::ActiveFirst,
+            "",
+        );
+        assert_eq!(active_first, vec![1, 0]);
+
+        let by_name =
+            filter_and_sort_indices(&quests, Tab::All, TypeFilter::All, SortMode::NameAsc, "");
+        assert_eq!(by_name, vec![1, 0]);
+        assert_eq!(quests[0].kind(), QuestKind::Game);
+        assert_eq!(quests[1].kind(), QuestKind::Video);
     }
 }
