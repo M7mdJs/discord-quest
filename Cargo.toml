@@ -1,7 +1,19 @@
 [package]
 name = "discord-quest"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+allow_attributes_without_reason = "deny"
 
 [dependencies]
 eframe = "0.29"
@@ -12,9 +24,6 @@ chrono = "0.4"
 base64 = "0.22"
 aes-gcm = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
 
 [profile.release]
 opt-level = "z"
