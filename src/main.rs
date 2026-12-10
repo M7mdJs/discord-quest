@@ -1,12 +1,16 @@
-// discord-quest-cli/src/main.rs
+// discord-quest/src/main.rs
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
-use eframe::egui;
+use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{json, Value};
 use std::env;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +24,13 @@ const SUPPORTED_TASKS: &[&str] = &[
     "PLAY_ACTIVITY",
     "WATCH_VIDEO_ON_MOBILE",
 ];
+
+#[derive(Clone, PartialEq)]
+enum Tab {
+    All,
+    Accepted,
+    Completed,
+}
 
 #[derive(Clone)]
 struct QuestItem {
@@ -43,21 +54,138 @@ struct AppState {
 
 struct QuestApp {
     token: String,
-    only_accepted: bool,
+    show_token: bool,
+    tab: Tab,
     state: Arc<Mutex<AppState>>,
+}
+
+#[cfg(windows)]
+fn dpapi_decrypt(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    unsafe {
+        let mut in_blob = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        if CryptUnprotectData(
+            &mut in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
+            &mut out_blob,
+        ) != 0
+        {
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let res = slice.to_vec();
+            windows_sys::Win32::Foundation::LocalFree(out_blob.pbData as _);
+            Some(res)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi_decrypt(_data: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+fn detect_discord_token() -> Option<String> {
+    let appdata = env::var("APPDATA").ok()?;
+    let variants = ["discord", "discordcanary", "discordptb", "discorddevelopment"];
+
+    for dir_name in variants {
+        let base = PathBuf::from(&appdata).join(dir_name);
+        let local_state_path = base.join("Local State");
+        let leveldb_dir = base.join("Local Storage").join("leveldb");
+        if !local_state_path.exists() || !leveldb_dir.exists() {
+            continue;
+        }
+
+        let state_str = fs::read_to_string(&local_state_path).ok()?;
+        let state_json: Value = serde_json::from_str(&state_str).ok()?;
+        let enc_key_b64 = state_json["os_crypt"]["encrypted_key"].as_str()?;
+        let enc_key = B64.decode(enc_key_b64).ok()?;
+        if enc_key.len() <= 5 {
+            continue;
+        }
+        let master_key = dpapi_decrypt(&enc_key[5..])?;
+        let cipher = Aes256Gcm::new_from_slice(&master_key).ok()?;
+
+        if let Ok(entries) = fs::read_dir(&leveldb_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if ext != "ldb" && ext != "log" {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    for part in text.split("dQw4w9WgXcQ:").skip(1) {
+                        let b64_end = part
+                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=')
+                            .unwrap_or(part.len());
+                        let b64_str = &part[..b64_end];
+                        if let Ok(raw) = B64.decode(b64_str) {
+                            if raw.len() > 15 {
+                                let nonce = Nonce::from_slice(&raw[3..15]);
+                                if let Ok(decrypted) = cipher.decrypt(nonce, &raw[15..]) {
+                                    if let Ok(tok) = String::from_utf8(decrypted) {
+                                        if tok.contains('.') {
+                                            return Some(tok);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl QuestApp {
     fn new() -> Self {
-        let token = env::var("DISCORD_TOKEN").unwrap_or_default();
+        let mut initial_logs = Vec::new();
+        let token = env::var("DISCORD_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let detected = detect_discord_token();
+                if detected.is_some() {
+                    initial_logs.push("Auto-detected Discord token from local client.".into());
+                }
+                detected
+            })
+            .unwrap_or_default();
+
+        if token.is_empty() {
+            initial_logs.push("Enter your Discord token or click Auto-Detect, then Load Quests.".into());
+        }
+
+        let state = Arc::new(Mutex::new(AppState {
+            quests: Vec::new(),
+            logs: initial_logs,
+            running: false,
+        }));
+
+        if !token.is_empty() {
+            load_quests_bg(token.clone(), state.clone());
+        }
+
         Self {
             token,
-            only_accepted: false,
-            state: Arc::new(Mutex::new(AppState {
-                quests: Vec::new(),
-                logs: vec!["Enter your Discord token and click Load Quests.".into()],
-                running: false,
-            })),
+            show_token: false,
+            tab: Tab::All,
+            state,
         }
     }
 }
@@ -325,71 +453,159 @@ fn run_quest_bg(token: String, quest: QuestItem, state: Arc<Mutex<AppState>>) {
 
 impl eframe::App for QuestApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(400));
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(30, 31, 34);
+        visuals.window_fill = Color32::from_rgb(30, 31, 34);
+        visuals.extreme_bg_color = Color32::from_rgb(24, 25, 28);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(43, 45, 49);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(56, 58, 64);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(71, 82, 196);
+        visuals.selection.bg_fill = Color32::from_rgb(88, 101, 242);
+        ctx.set_visuals(visuals);
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Discord Quest Manager");
-            ui.add_space(6.0);
-
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("Token:");
-                ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(340.0));
-                if ui.button("Load Quests").clicked() {
-                    load_quests_bg(self.token.clone(), self.state.clone());
-                }
+                ui.heading(RichText::new("Discord Quest Manager").color(Color32::WHITE).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = self.state.lock().map(|s| s.running).unwrap_or(false);
+                    let (label, color) = if running {
+                        ("Running", Color32::from_rgb(35, 165, 90))
+                    } else {
+                        ("Idle", Color32::from_rgb(128, 132, 142))
+                    };
+                    ui.label(RichText::new(format!("● {label}")).color(color).small());
+                });
             });
+            ui.add_space(8.0);
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.only_accepted, false, "All Quests");
-                ui.selectable_value(&mut self.only_accepted, true, "Accepted Quests");
-            });
-            ui.separator();
+            egui::Frame::none()
+                .fill(Color32::from_rgb(43, 45, 49))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Token").color(Color32::LIGHT_GRAY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.token)
+                                .password(!self.show_token)
+                                .desired_width(250.0)
+                                .hint_text("Discord token..."),
+                        );
+                        if ui.button(if self.show_token { "Hide" } else { "Show" }).clicked() {
+                            self.show_token = !self.show_token;
+                        }
+                        if ui.button("Auto-Detect").clicked() {
+                            if let Some(tok) = detect_discord_token() {
+                                self.token = tok;
+                                push_log(&self.state, "Auto-detected Discord token.".into());
+                            } else {
+                                push_log(&self.state, "Could not auto-detect token from local Discord app.".into());
+                            }
+                        }
+                        let load_btn = egui::Button::new(RichText::new("Load Quests").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(88, 101, 242));
+                        if ui.add(load_btn).clicked() {
+                            load_quests_bg(self.token.clone(), self.state.clone());
+                        }
+                    });
+                });
 
+            ui.add_space(8.0);
             let (quests, logs, running) = {
                 let s = self.state.lock().unwrap();
                 (s.quests.clone(), s.logs.clone(), s.running)
             };
 
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            let all_count = quests.len();
+            let acc_count = quests.iter().filter(|q| q.enrolled && !q.completed && !q.expired).count();
+            let comp_count = quests.iter().filter(|q| q.completed).count();
+
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::All, format!("All ({all_count})"));
+                ui.selectable_value(&mut self.tab, Tab::Accepted, format!("Accepted ({acc_count})"));
+                ui.selectable_value(&mut self.tab, Tab::Completed, format!("Completed ({comp_count})"));
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                 for q in quests {
-                    if self.only_accepted && (!q.enrolled || q.completed || q.expired) {
+                    let show = match self.tab {
+                        Tab::All => true,
+                        Tab::Accepted => q.enrolled && !q.completed && !q.expired,
+                        Tab::Completed => q.completed,
+                    };
+                    if !show {
                         continue;
                     }
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(&q.name);
-                            ui.label(format!("[{}]", q.status));
-                            ui.label(&q.task);
-                        });
-                        if q.needed > 0 {
-                            let frac = (q.done as f32 / q.needed as f32).clamp(0.0, 1.0);
-                            ui.add(egui::ProgressBar::new(frac).text(format!("{}/{}s", q.done, q.needed)));
-                        }
-                        if q.enrolled && !q.completed && !q.expired {
-                            if ui.add_enabled(!running, egui::Button::new("Run Quest")).clicked() {
-                                run_quest_bg(self.token.clone(), q.clone(), self.state.clone());
+
+                    let badge_color = match q.status.as_str() {
+                        "Accepted" => Color32::from_rgb(88, 101, 242),
+                        "Completed" => Color32::from_rgb(35, 165, 90),
+                        "Expired" => Color32::from_rgb(218, 55, 60),
+                        _ => Color32::from_rgb(100, 104, 114),
+                    };
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(43, 45, 49))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 58, 64)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&q.name).color(Color32::WHITE).strong());
+                                ui.label(RichText::new(format!(" {} ", q.status)).background_color(badge_color).color(Color32::WHITE).small());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(&q.task).color(Color32::GRAY).small());
+                                });
+                            });
+                            ui.add_space(4.0);
+                            if q.needed > 0 {
+                                let frac = (q.done as f32 / q.needed as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .fill(Color32::from_rgb(88, 101, 242))
+                                        .text(format!("{}/{}s", q.done, q.needed)),
+                                );
                             }
-                        }
-                    });
-                    ui.add_space(4.0);
+                            if q.enrolled && !q.completed && !q.expired {
+                                ui.add_space(4.0);
+                                let btn = egui::Button::new(RichText::new("Run Quest").color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(35, 165, 90))
+                                    .min_size(Vec2::new(90.0, 24.0));
+                                if ui.add_enabled(!running, btn).clicked() {
+                                    run_quest_bg(self.token.clone(), q.clone(), self.state.clone());
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
                 }
             });
 
             ui.separator();
-            ui.label("Log:");
-            egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
-                for line in logs {
-                    ui.label(line);
-                }
-            });
+            ui.label(RichText::new("Activity Log").color(Color32::LIGHT_GRAY).small());
+            egui::Frame::none()
+                .fill(Color32::from_rgb(24, 25, 28))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(100.0).stick_to_bottom(true).show(ui, |ui| {
+                        for line in logs {
+                            ui.label(RichText::new(line).monospace().small().color(Color32::from_rgb(181, 186, 193)));
+                        }
+                    });
+                });
         });
     }
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([580.0, 560.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([640.0, 600.0])
+            .with_min_inner_size([520.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
