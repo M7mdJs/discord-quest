@@ -27,7 +27,7 @@ const SUPPORTED_TASKS: &[&str] = &[
     "PLAY_ACTIVITY",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestStatus {
     Accepted,
     Completed,

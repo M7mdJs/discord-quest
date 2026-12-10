@@ -259,7 +259,7 @@ impl eframe::App for QuestApp {
                 ui.add_space(8.0);
                 egui::Frame::none()
                     .fill(Color32::from_rgb(35, 37, 42))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 51, 58)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 51, 58)))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(10.0)
                     .show(ui, |ui| {
@@ -307,7 +307,7 @@ impl eframe::App for QuestApp {
                     ui.add_space(6.0);
                     egui::Frame::none()
                         .fill(Color32::from_rgb(78, 30, 34))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(218, 55, 60)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(218, 55, 60)))
                         .rounding(Rounding::same(6.0))
                         .inner_margin(8.0)
                         .show(ui, |ui| {
@@ -388,7 +388,7 @@ impl eframe::App for QuestApp {
                 ui.add_space(4.0);
                 egui::Frame::none()
                     .fill(Color32::from_rgb(17, 18, 21))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 44, 50)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 44, 50)))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -451,7 +451,7 @@ impl eframe::App for QuestApp {
                                 egui::Frame::none()
                                     .fill(Color32::from_rgb(35, 37, 42))
                                     .stroke(Stroke::new(
-                                        1.0,
+                                        1.0_f32,
                                         if is_this_running {
                                             Color32::from_rgb(35, 165, 90)
                                         } else {
