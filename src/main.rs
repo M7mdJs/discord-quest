@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -44,12 +45,14 @@ struct QuestItem {
     done: i64,
     needed: i64,
     app_id: Option<String>,
+    image_url: Option<String>,
 }
 
 struct AppState {
     quests: Vec<QuestItem>,
     logs: Vec<String>,
     running: bool,
+    raw_images: HashMap<String, egui::ColorImage>,
 }
 
 struct QuestApp {
@@ -57,6 +60,7 @@ struct QuestApp {
     show_token: bool,
     tab: Tab,
     state: Arc<Mutex<AppState>>,
+    textures: HashMap<String, egui::TextureHandle>,
 }
 
 #[cfg(windows)]
@@ -175,6 +179,7 @@ impl QuestApp {
             quests: Vec::new(),
             logs: initial_logs,
             running: false,
+            raw_images: HashMap::new(),
         }));
 
         if !token.is_empty() {
@@ -186,6 +191,7 @@ impl QuestApp {
             show_token: false,
             tab: Tab::All,
             state,
+            textures: HashMap::new(),
         }
     }
 }
@@ -259,6 +265,12 @@ fn parse_quests(raw: Vec<Value>) -> Vec<QuestItem> {
             }
         }
 
+        let image_url = q["config"]["assets"]["game_tile"]
+            .as_str()
+            .or_else(|| q["config"]["assets"]["hero"].as_str())
+            .or_else(|| q["config"]["assets"]["logotype"].as_str())
+            .map(|asset| format!("https://cdn.discordapp.com/quests/{id}/{asset}?format=png&width=128&height=128"));
+
         out.push(QuestItem {
             id,
             name,
@@ -270,6 +282,7 @@ fn parse_quests(raw: Vec<Value>) -> Vec<QuestItem> {
             done,
             needed,
             app_id,
+            image_url,
         });
     }
     out
@@ -301,10 +314,29 @@ fn load_quests_bg(token: String, state: Arc<Mutex<AppState>>) {
                     let raw = body["quests"].as_array().cloned().unwrap_or_default();
                     let parsed = parse_quests(raw);
                     let count = parsed.len();
+                    let img_jobs: Vec<(String, String)> = parsed
+                        .iter()
+                        .filter_map(|q| q.image_url.as_ref().map(|u| (q.id.clone(), u.clone())))
+                        .collect();
                     if let Ok(mut s) = state.lock() {
                         s.quests = parsed;
                     }
                     push_log(&state, format!("Loaded {count} quests."));
+
+                    for (qid, url) in img_jobs {
+                        if let Ok(img_resp) = client.get(&url).send() {
+                            if let Ok(bytes) = img_resp.bytes() {
+                                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                                    let rgba = dyn_img.to_rgba8();
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                                    if let Ok(mut s) = state.lock() {
+                                        s.raw_images.insert(qid, color_img);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(r) => push_log(&state, format!("HTTP {}: failed to load quests.", r.status())),
@@ -335,10 +367,11 @@ fn run_quest_bg(token: String, quest: QuestItem, state: Arc<Mutex<AppState>>) {
 
         match quest.task.as_str() {
             "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
-                let speed = 7;
+                let speed = 15;
+                let wait_secs = 4;
                 let mut completed = false;
                 loop {
-                    let remaining = (needed - done).min(speed);
+                    let remaining = (needed - done).min(wait_secs);
                     thread::sleep(Duration::from_secs(remaining.max(1) as u64));
                     let ts = done + speed;
                     let jitter = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() % 1000) as f64 / 1000.0;
@@ -514,10 +547,15 @@ impl eframe::App for QuestApp {
                 });
 
             ui.add_space(8.0);
-            let (quests, logs, running) = {
-                let s = self.state.lock().unwrap();
-                (s.quests.clone(), s.logs.clone(), s.running)
+            let (quests, logs, running, new_images) = {
+                let mut s = self.state.lock().unwrap();
+                let imgs: Vec<(String, egui::ColorImage)> = s.raw_images.drain().collect();
+                (s.quests.clone(), s.logs.clone(), s.running, imgs)
             };
+            for (qid, color_img) in new_images {
+                let tex = ctx.load_texture(format!("quest_{qid}"), color_img, egui::TextureOptions::LINEAR);
+                self.textures.insert(qid, tex);
+            }
 
             let all_count = quests.len();
             let acc_count = quests.iter().filter(|q| q.enrolled && !q.completed && !q.expired).count();
@@ -555,30 +593,37 @@ impl eframe::App for QuestApp {
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&q.name).color(Color32::WHITE).strong());
-                                ui.label(RichText::new(format!(" {} ", q.status)).background_color(badge_color).color(Color32::WHITE).small());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(&q.task).color(Color32::GRAY).small());
+                                if let Some(tex) = self.textures.get(&q.id) {
+                                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(48.0, 48.0)).rounding(Rounding::same(6.0)));
+                                }
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&q.name).color(Color32::WHITE).strong());
+                                        ui.label(RichText::new(format!(" {} ", q.status)).background_color(badge_color).color(Color32::WHITE).small());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(&q.task).color(Color32::GRAY).small());
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    if q.needed > 0 {
+                                        let frac = (q.done as f32 / q.needed as f32).clamp(0.0, 1.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .fill(Color32::from_rgb(88, 101, 242))
+                                                .text(format!("{}/{}s", q.done, q.needed)),
+                                        );
+                                    }
+                                    if q.enrolled && !q.completed && !q.expired {
+                                        ui.add_space(4.0);
+                                        let btn = egui::Button::new(RichText::new("Run Quest").color(Color32::WHITE))
+                                            .fill(Color32::from_rgb(35, 165, 90))
+                                            .min_size(Vec2::new(90.0, 24.0));
+                                        if ui.add_enabled(!running, btn).clicked() {
+                                            run_quest_bg(self.token.clone(), q.clone(), self.state.clone());
+                                        }
+                                    }
                                 });
                             });
-                            ui.add_space(4.0);
-                            if q.needed > 0 {
-                                let frac = (q.done as f32 / q.needed as f32).clamp(0.0, 1.0);
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .fill(Color32::from_rgb(88, 101, 242))
-                                        .text(format!("{}/{}s", q.done, q.needed)),
-                                );
-                            }
-                            if q.enrolled && !q.completed && !q.expired {
-                                ui.add_space(4.0);
-                                let btn = egui::Button::new(RichText::new("Run Quest").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(35, 165, 90))
-                                    .min_size(Vec2::new(90.0, 24.0));
-                                if ui.add_enabled(!running, btn).clicked() {
-                                    run_quest_bg(self.token.clone(), q.clone(), self.state.clone());
-                                }
-                            }
                         });
                     ui.add_space(6.0);
                 }
