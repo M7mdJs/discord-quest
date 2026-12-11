@@ -253,36 +253,36 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_fill = SURFACE;
     v.extreme_bg_color = BG_DEEP;
     v.faint_bg_color = SURFACE;
-    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(8.0);
     v.selection.bg_fill = with_alpha(ACCENT, 140);
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     let radius = Rounding::same(8.0);
     v.widgets.noninteractive.bg_fill = SURFACE;
     v.widgets.noninteractive.weak_bg_fill = SURFACE;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.rounding = radius;
 
     v.widgets.inactive.bg_fill = SURFACE_HI;
     v.widgets.inactive.weak_bg_fill = SURFACE_HI;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.rounding = radius;
 
     v.widgets.hovered.bg_fill = Color32::from_rgb(48, 53, 74);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 53, 74);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, with_alpha(ACCENT_HI, 200));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(ACCENT_HI, 200));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     v.widgets.hovered.rounding = radius;
     v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = ACCENT;
     v.widgets.active.weak_bg_fill = ACCENT;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HI);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_HI);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     v.widgets.active.rounding = radius;
     v.widgets.active.expansion = 0.0;
 
@@ -325,9 +325,9 @@ fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 
 fn chip_button(ui: &mut egui::Ui, selected: bool, text: &str, compact: bool) -> egui::Response {
     let (fill, fg, stroke) = if selected {
-        (ACCENT, Color32::WHITE, Stroke::new(1.0, ACCENT_HI))
+        (ACCENT, Color32::WHITE, Stroke::new(1.0_f32, ACCENT_HI))
     } else {
-        (SURFACE, TEXT_DIM, Stroke::new(1.0, BORDER))
+        (SURFACE, TEXT_DIM, Stroke::new(1.0_f32, BORDER))
     };
     let height = if compact { 24.0 } else { 32.0 };
     let size = if compact { 12.5 } else { 13.5 };
@@ -357,7 +357,7 @@ fn progress_bar(ui: &mut egui::Ui, frac: f32, color: Color32, label: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(8.0), BG_DEEP);
-    painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, BORDER));
+    painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
     let frac = frac.clamp(0.0, 1.0);
     if frac > 0.0 {
         let min_w = 16.0_f32.min(rect.width());
@@ -389,7 +389,7 @@ fn thumbnail(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, name: &str, t
         painter.rect_stroke(
             rect,
             Rounding::same(12.0),
-            Stroke::new(1.0, with_alpha(tint, 90)),
+            Stroke::new(1.0_f32, with_alpha(tint, 90)),
         );
         let initial = name
             .chars()
@@ -439,7 +439,7 @@ fn quest_card(
     let card = egui::Frame::none()
         .fill(SURFACE)
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             if is_running {
                 with_alpha(GREEN, 170)
             } else {
@@ -546,7 +546,7 @@ fn quest_card(
         painter.rect_stroke(
             rect,
             Rounding::same(14.0),
-            Stroke::new(1.0, with_alpha(ACCENT_HI, 120)),
+            Stroke::new(1.0_f32, with_alpha(ACCENT_HI, 120)),
         );
     }
     action
@@ -612,7 +612,7 @@ impl eframe::App for QuestApp {
                     ui.painter().rect_stroke(
                         logo,
                         Rounding::same(11.0),
-                        Stroke::new(1.0, ACCENT_HI),
+                        Stroke::new(1.0_f32, ACCENT_HI),
                     );
                     ui.painter().text(
                         logo.center(),
@@ -648,7 +648,7 @@ impl eframe::App for QuestApp {
                         };
                         egui::Frame::none()
                             .fill(with_alpha(color, 28))
-                            .stroke(Stroke::new(1.0, with_alpha(color, 90)))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(color, 90)))
                             .rounding(Rounding::same(99.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 5.0))
                             .show(ui, |ui| {
@@ -689,7 +689,7 @@ impl eframe::App for QuestApp {
                 // Token card
                 egui::Frame::none()
                     .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(ui, |ui| {
@@ -756,7 +756,7 @@ impl eframe::App for QuestApp {
                     ui.add_space(2.0);
                     egui::Frame::none()
                         .fill(with_alpha(RED, 30))
-                        .stroke(Stroke::new(1.0, with_alpha(RED, 140)))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(RED, 140)))
                         .rounding(Rounding::same(10.0))
                         .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
@@ -893,7 +893,7 @@ impl eframe::App for QuestApp {
                 if self.log_open {
                     egui::Frame::none()
                         .fill(BG_DEEP)
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .rounding(Rounding::same(10.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
@@ -962,7 +962,7 @@ impl eframe::App for QuestApp {
                         ui.painter().circle_stroke(
                             icon.center(),
                             28.0,
-                            Stroke::new(1.0, with_alpha(ACCENT_HI, 90)),
+                            Stroke::new(1.0_f32, with_alpha(ACCENT_HI, 90)),
                         );
                         ui.painter().text(
                             icon.center(),
