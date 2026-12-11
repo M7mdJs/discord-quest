@@ -453,9 +453,9 @@ fn verified_badge(ui: &mut egui::Ui) {
     ));
 }
 
-fn reward_ring(ui: &mut egui::Ui, frac: f32, completed: bool) {
+fn reward_ring(ui: &mut egui::Ui, frac: f32, completed: bool) -> egui::Response {
     use std::f32::consts::{FRAC_PI_2, TAU};
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(68.0), egui::Sense::hover());
     let c = rect.center();
     let radius = 31.0_f32;
     let painter = ui.painter();
@@ -490,6 +490,7 @@ fn reward_ring(ui: &mut egui::Ui, frac: f32, completed: bool) {
             Stroke::NONE,
         ));
     }
+    response
 }
 
 fn draw_banner(
@@ -551,13 +552,24 @@ fn draw_banner(
             text_x = tile_rect.right() + 12.0;
         }
     }
-    ui.painter().text(
-        egui::pos2(text_x, rect.bottom() - 12.0),
-        egui::Align2::LEFT_BOTTOM,
-        game.to_uppercase(),
-        FontId::proportional(27.0),
-        Color32::WHITE,
+    let painter = ui.painter();
+    let max_w = (rect.right() - text_x - 16.0).max(40.0);
+    let title = game.to_uppercase();
+    let mut size = 27.0_f32;
+    let mut galley =
+        painter.layout_no_wrap(title.clone(), FontId::proportional(size), Color32::WHITE);
+    while galley.size().x > max_w && size > 15.0 {
+        size -= 1.0;
+        galley = painter.layout_no_wrap(title.clone(), FontId::proportional(size), Color32::WHITE);
+    }
+    let pos = egui::pos2(text_x, rect.bottom() - 12.0 - galley.size().y);
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(text_x, rect.top()),
+        egui::pos2(rect.right() - 12.0, rect.bottom()),
     );
+    painter
+        .with_clip_rect(clip)
+        .galley(pos, galley, Color32::WHITE);
     rect
 }
 
@@ -606,29 +618,26 @@ fn quest_card(
             let width = ui.available_width();
             let banner_rect = draw_banner(ui, width, tex.banner, tex.tile, &game, kind_color);
 
-            ui.allocate_new_ui(
-                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            let mut pill_ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
                     banner_rect.min + Vec2::new(12.0, 10.0),
                     Vec2::new(width - 24.0, 24.0),
-                )),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        pill(
-                            ui,
-                            kind.label(),
-                            Color32::WHITE,
-                            with_alpha(kind_color, 215),
-                        );
-                        let label = if is_running {
-                            "RUNNING".to_string()
-                        } else {
-                            q.status.label().to_uppercase()
-                        };
-                        pill(ui, &label, Color32::WHITE, with_alpha(status_color, 215));
-                    });
-                },
-            );
+                )));
+            pill_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                pill(
+                    ui,
+                    kind.label(),
+                    Color32::WHITE,
+                    with_alpha(kind_color, 215),
+                );
+                let label = if is_running {
+                    "RUNNING".to_string()
+                } else {
+                    q.status.label().to_uppercase()
+                };
+                pill(ui, &label, Color32::WHITE, with_alpha(status_color, 215));
+            });
 
             egui::Frame::none()
                 .inner_margin(egui::Margin {
@@ -659,24 +668,37 @@ fn quest_card(
                     ui.add_space(4.0);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
-                        reward_ring(ui, q.progress_ratio(), q.status == QuestStatus::Completed);
+                        let ring =
+                            reward_ring(ui, q.progress_ratio(), q.status == QuestStatus::Completed);
+                        if let Some(raw) = &q.raw_progress {
+                            ring.on_hover_text(format!(
+                                "Raw progress from Discord:\n{raw}\n\nShown: {} / {} s",
+                                q.done, q.needed
+                            ));
+                        }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
-                                RichText::new(format!("{} QUEST", game.to_uppercase()))
-                                    .size(11.0)
-                                    .color(ACCENT_HI)
-                                    .strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} QUEST", game.to_uppercase()))
+                                        .size(11.0)
+                                        .color(ACCENT_HI)
+                                        .strong(),
+                                )
+                                .truncate(),
                             );
                             let reward_text = q
                                 .reward_label
                                 .as_deref()
                                 .map_or_else(|| "Reward".to_string(), str::to_string);
-                            ui.label(
-                                RichText::new(format!("Claim {reward_text}"))
-                                    .size(17.0)
-                                    .color(TEXT)
-                                    .strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Claim {reward_text}"))
+                                        .size(17.0)
+                                        .color(TEXT)
+                                        .strong(),
+                                )
+                                .truncate(),
                             );
 
                             let (before, name, after) =

@@ -137,6 +137,7 @@ pub struct QuestItem {
     pub publisher: Option<String>,
     pub expires_at: Option<String>,
     pub banner_url: Option<String>,
+    pub raw_progress: Option<String>,
 }
 
 impl QuestItem {
@@ -533,6 +534,11 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
     let game_title = non_empty(&q["config"]["messages"]["game_title"]);
     let publisher = non_empty(&q["config"]["messages"]["game_publisher"]);
     let expires_at = non_empty(&q["config"]["expires_at"]);
+    let raw_progress = q["user_status"]["progress"].as_object().map(|_| {
+        let mut raw = q["user_status"]["progress"].to_string();
+        raw.truncate(400);
+        raw
+    });
 
     Some(QuestItem {
         id,
@@ -548,6 +554,7 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         publisher,
         expires_at,
         banner_url,
+        raw_progress,
     })
 }
 
@@ -1206,6 +1213,7 @@ mod tests {
                 publisher: None,
                 expires_at: None,
                 banner_url: None,
+                raw_progress: None,
             },
             QuestItem {
                 id: "2".into(),
@@ -1221,6 +1229,7 @@ mod tests {
                 publisher: None,
                 expires_at: None,
                 banner_url: None,
+                raw_progress: None,
             },
         ];
 
