@@ -133,6 +133,10 @@ pub struct QuestItem {
     pub app_id: Option<String>,
     pub image_url: Option<String>,
     pub reward_label: Option<String>,
+    pub game_title: Option<String>,
+    pub publisher: Option<String>,
+    pub expires_at: Option<String>,
+    pub banner_url: Option<String>,
 }
 
 impl QuestItem {
@@ -148,6 +152,10 @@ impl QuestItem {
         } else {
             QuestKind::Other
         }
+    }
+
+    pub fn ends_label(&self) -> Option<String> {
+        format_end_date(self.expires_at.as_deref()?)
     }
 
     pub fn is_video(&self) -> bool {
@@ -412,16 +420,32 @@ pub fn is_expired(quest: &Value) -> bool {
     false
 }
 
+pub fn format_end_date(rfc3339: &str) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(rfc3339).ok()?;
+    Some(dt.with_timezone(&chrono::Local).format("%d/%m").to_string())
+}
+
 pub fn pick_quest_image(id: &str, assets: &Value) -> Option<String> {
-    let keys = [
-        "game_tile_dark",
-        "game_tile_light",
-        "game_tile",
-        "hero",
-        "quest_bar_hero",
-    ];
+    pick_asset(
+        id,
+        assets,
+        &[
+            "game_tile_dark",
+            "game_tile_light",
+            "game_tile",
+            "hero",
+            "quest_bar_hero",
+        ],
+    )
+}
+
+pub fn pick_banner_image(id: &str, assets: &Value) -> Option<String> {
+    pick_asset(id, assets, &["hero", "quest_bar_hero"])
+}
+
+fn pick_asset(id: &str, assets: &Value, keys: &[&str]) -> Option<String> {
     for key in keys {
-        if let Some(val) = assets[key].as_str() {
+        if let Some(val) = assets[*key].as_str() {
             if val.is_empty() || val == "PLACEHOLDER" {
                 continue;
             }
@@ -499,6 +523,16 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         .as_str()
         .map(|s| s.to_string());
     let image_url = pick_quest_image(&id, &q["config"]["assets"]);
+    let banner_url = pick_banner_image(&id, &q["config"]["assets"]);
+    let non_empty = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let game_title = non_empty(&q["config"]["messages"]["game_title"]);
+    let publisher = non_empty(&q["config"]["messages"]["game_publisher"]);
+    let expires_at = non_empty(&q["config"]["expires_at"]);
 
     Some(QuestItem {
         id,
@@ -510,6 +544,10 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         app_id,
         image_url,
         reward_label,
+        game_title,
+        publisher,
+        expires_at,
+        banner_url,
     })
 }
 
@@ -612,12 +650,41 @@ pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn(
 
         let primary = body["quests"].as_array().cloned().unwrap_or_default();
         let extra = fetch_decisions(&client);
+        for q in primary.iter().chain(extra.iter()) {
+            let cand = if q["quest"].is_object() {
+                &q["quest"]
+            } else {
+                q
+            };
+            let prog = &cand["user_status"]["progress"];
+            if prog.is_object() {
+                let name = cand["config"]["messages"]["quest_name"]
+                    .as_str()
+                    .unwrap_or("?");
+                let mut raw = prog.to_string();
+                raw.truncate(300);
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::Log(format!("{name}: raw progress {raw}")),
+                );
+            }
+        }
         let parsed = parse_and_merge_quests(primary, extra);
         let count = parsed.len();
-        let img_jobs: Vec<(String, String)> = parsed
+        let mut img_jobs: Vec<(String, String, u32, u32)> = parsed
             .iter()
-            .filter_map(|q| q.image_url.as_ref().map(|u| (q.id.clone(), u.clone())))
+            .filter_map(|q| {
+                q.image_url
+                    .as_ref()
+                    .map(|u| (q.id.clone(), u.clone(), 112, 112))
+            })
             .collect();
+        img_jobs.extend(parsed.iter().filter_map(|q| {
+            q.banner_url
+                .as_ref()
+                .map(|u| (format!("{}#banner", q.id), u.clone(), 720, 270))
+        }));
 
         send_event(&tx, notify.as_ref(), BgEvent::QuestsLoaded(parsed));
         send_event(
@@ -631,12 +698,12 @@ pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn(
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        for (qid, url) in img_jobs {
+        for (qid, url, max_w, max_h) in img_jobs {
             if let Ok(img_resp) = cdn_client.get(&url).send() {
                 if img_resp.status().is_success() {
                     if let Ok(bytes) = img_resp.bytes() {
                         if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                            let thumb = dyn_img.thumbnail(112, 112);
+                            let thumb = dyn_img.thumbnail(max_w, max_h);
                             let rgba = thumb.to_rgba8();
                             let decoded = DecodedImage {
                                 quest_id: qid,
@@ -1135,6 +1202,10 @@ mod tests {
                 app_id: None,
                 image_url: None,
                 reward_label: None,
+                game_title: None,
+                publisher: None,
+                expires_at: None,
+                banner_url: None,
             },
             QuestItem {
                 id: "2".into(),
@@ -1146,6 +1217,10 @@ mod tests {
                 app_id: None,
                 image_url: None,
                 reward_label: None,
+                game_title: None,
+                publisher: None,
+                expires_at: None,
+                banner_url: None,
             },
         ];
 
@@ -1167,5 +1242,12 @@ mod tests {
         assert_eq!(by_name, vec![1, 0]);
         assert_eq!(quests[0].kind(), QuestKind::Game);
         assert_eq!(quests[1].kind(), QuestKind::Video);
+    }
+
+    #[test]
+    fn formats_end_date_and_rejects_garbage() {
+        let label = format_end_date("2026-12-28T12:00:00+00:00");
+        assert_eq!(label.as_deref().map(str::len), Some(5));
+        assert_eq!(format_end_date("not a date"), None);
     }
 }

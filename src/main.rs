@@ -26,15 +26,17 @@ const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
 const ACCENT_HI: Color32 = Color32::from_rgb(120, 131, 255);
 const GREEN: Color32 = Color32::from_rgb(35, 165, 90);
 const RED: Color32 = Color32::from_rgb(237, 66, 69);
-const AMBER: Color32 = Color32::from_rgb(250, 166, 26);
 const SKY: Color32 = Color32::from_rgb(14, 165, 233);
 const VIOLET: Color32 = Color32::from_rgb(155, 110, 255);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const TEAL: Color32 = Color32::from_rgb(20, 184, 166);
 const SLATE: Color32 = Color32::from_rgb(100, 116, 139);
 
-const THUMB_SIZE: f32 = 72.0;
-const ACTION_BTN_W: f32 = 124.0;
+const CARD_BG: Color32 = Color32::from_rgb(18, 19, 25);
+const CARD_MIN_W: f32 = 360.0;
+const CARD_GAP: f32 = 14.0;
+const BANNER_H: f32 = 128.0;
+const BODY_MIN_H: f32 = 200.0;
 const MAX_LOG_LINES: usize = 200;
 
 struct QuestApp {
@@ -49,6 +51,7 @@ struct QuestApp {
     filtered_indices: Vec<usize>,
     logs: Vec<String>,
     log_open: bool,
+    synced_at: Option<String>,
     last_error: Option<String>,
     running_quest_id: Option<String>,
     stop_flag: Arc<AtomicBool>,
@@ -93,6 +96,7 @@ impl QuestApp {
             filtered_indices: Vec::new(),
             logs,
             log_open: true,
+            synced_at: None,
             last_error: None,
             running_quest_id: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -132,6 +136,7 @@ impl QuestApp {
                 }
                 BgEvent::QuestsLoaded(items) => {
                     self.quests = items;
+                    self.synced_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
                     self.last_error = None;
                     filter_dirty = true;
                 }
@@ -341,69 +346,219 @@ fn chip_button(ui: &mut egui::Ui, selected: bool, text: &str, compact: bool) -> 
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn action_button(ui: &mut egui::Ui, text: &str, fill: Color32, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-            .fill(fill)
-            .rounding(Rounding::same(9.0))
-            .min_size(Vec2::new(ACTION_BTN_W, 34.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn progress_bar(ui: &mut egui::Ui, frac: f32, color: Color32, label: &str) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(8.0), BG_DEEP);
-    painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
-    let frac = frac.clamp(0.0, 1.0);
-    if frac > 0.0 {
-        let min_w = 16.0_f32.min(rect.width());
-        let fill_w = (rect.width() * frac).clamp(min_w, rect.width());
-        let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(fill, Rounding::same(8.0), color);
+fn card_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: Option<Color32>,
+    enabled: bool,
+) -> egui::Response {
+    let mut btn = egui::Button::new(RichText::new(text).size(14.5).color(TEXT))
+        .rounding(Rounding::same(8.0))
+        .min_size(Vec2::new(ui.available_width(), 40.0));
+    if let Some(f) = fill {
+        btn = btn.fill(f);
     }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(10.5),
-        Color32::WHITE,
-    );
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn thumbnail(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, name: &str, tint: Color32) {
-    let size = Vec2::splat(THUMB_SIZE);
-    if let Some(tex) = tex {
-        ui.add(
+fn cover_uv(tex_size: Vec2, target: Vec2) -> egui::Rect {
+    let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target.y <= 0.0 {
+        return full;
+    }
+    let target_aspect = target.x / target.y;
+    let image_aspect = tex_size.x / tex_size.y;
+    if image_aspect > target_aspect {
+        let w = target_aspect / image_aspect;
+        egui::Rect::from_min_max(
+            egui::pos2((1.0 - w) / 2.0, 0.0),
+            egui::pos2((1.0 + w) / 2.0, 1.0),
+        )
+    } else {
+        let h = image_aspect / target_aspect;
+        egui::Rect::from_min_max(
+            egui::pos2(0.0, (1.0 - h) / 2.0),
+            egui::pos2(1.0, (1.0 + h) / 2.0),
+        )
+    }
+}
+
+fn minutes_label(secs: i64) -> String {
+    if secs >= 60 {
+        let m = (secs + 30) / 60;
+        if m == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{m} minutes")
+        }
+    } else {
+        format!("{} seconds", secs.max(0))
+    }
+}
+
+/// Returns (text before the game name, game name, text after it).
+fn quest_blurb(
+    kind: QuestKind,
+    game: &str,
+    needed: i64,
+    reward: Option<&str>,
+) -> (String, String, String) {
+    let dur = minutes_label(needed);
+    let win = match reward {
+        Some(r) => format!("win {r}"),
+        None => "claim the reward".to_string(),
+    };
+    match kind {
+        QuestKind::Game => (
+            "Play ".to_string(),
+            game.to_string(),
+            format!(" for {dur} with your Discord client open and {win}."),
+        ),
+        QuestKind::Video => (
+            "Watch a video from ".to_string(),
+            game.to_string(),
+            format!(" for {dur} and {win}."),
+        ),
+        QuestKind::Stream => (
+            "Stream ".to_string(),
+            game.to_string(),
+            format!(" for {dur} and {win}."),
+        ),
+        QuestKind::Activity => (
+            "Play ".to_string(),
+            game.to_string(),
+            format!(" in an Activity for {dur} and {win}."),
+        ),
+        QuestKind::Other => (
+            "Complete the ".to_string(),
+            game.to_string(),
+            format!(" quest and {win}."),
+        ),
+    }
+}
+
+fn verified_badge(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+    let c = rect.center();
+    let painter = ui.painter();
+    painter.circle_filled(c, 7.0, GREEN);
+    painter.add(egui::Shape::line(
+        vec![
+            c + Vec2::new(-3.0, 0.2),
+            c + Vec2::new(-0.8, 2.6),
+            c + Vec2::new(3.2, -2.2),
+        ],
+        Stroke::new(1.6_f32, Color32::WHITE),
+    ));
+}
+
+fn reward_ring(ui: &mut egui::Ui, frac: f32, completed: bool) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), egui::Sense::hover());
+    let c = rect.center();
+    let radius = 31.0_f32;
+    let painter = ui.painter();
+    painter.circle_stroke(c, radius, Stroke::new(4.0_f32, with_alpha(GREEN, 55)));
+    let frac = if completed { 1.0 } else { frac.clamp(0.0, 1.0) };
+    if frac > 0.0 {
+        let steps = ((frac * 90.0).ceil() as usize).max(2);
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = -FRAC_PI_2 + TAU * frac * (i as f32 / steps as f32);
+                c + Vec2::new(a.cos(), a.sin()) * radius
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(4.0_f32, GREEN)));
+    }
+    painter.circle_filled(c, 24.0, Color32::from_rgb(72, 34, 150));
+    painter.circle_stroke(
+        c,
+        24.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(150, 100, 255)),
+    );
+    let star = Color32::from_rgb(235, 225, 255);
+    for (w, h) in [(4.5_f32, 15.0_f32), (15.0, 4.5)] {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                c + Vec2::new(0.0, -h),
+                c + Vec2::new(w, 0.0),
+                c + Vec2::new(0.0, h),
+                c + Vec2::new(-w, 0.0),
+            ],
+            star,
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn draw_banner(
+    ui: &mut egui::Ui,
+    width: f32,
+    banner: Option<&egui::TextureHandle>,
+    tile: Option<&egui::TextureHandle>,
+    game: &str,
+    tint: Color32,
+) -> egui::Rect {
+    let size = Vec2::new(width, BANNER_H);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let top = Rounding {
+        nw: 13.0,
+        ne: 13.0,
+        sw: 0.0,
+        se: 0.0,
+    };
+    if let Some(tex) = banner {
+        ui.put(
+            rect,
             egui::Image::new(tex)
+                .uv(cover_uv(tex.size_vec2(), size))
                 .fit_to_exact_size(size)
-                .rounding(Rounding::same(12.0)),
+                .rounding(top),
         );
     } else {
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, Rounding::same(12.0), with_alpha(tint, 45));
-        painter.rect_stroke(
-            rect,
-            Rounding::same(12.0),
-            Stroke::new(1.0_f32, with_alpha(tint, 90)),
-        );
-        let initial = name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "Q".to_string());
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            initial,
-            FontId::proportional(28.0),
-            tint,
-        );
+        ui.painter().rect_filled(rect, top, with_alpha(tint, 60));
     }
+
+    let steps = 24_u32;
+    let grad_h = 84.0_f32;
+    let strip_h = grad_h / steps as f32;
+    let painter = ui.painter();
+    for i in 0..steps {
+        let t = i as f32 / steps as f32;
+        let y0 = rect.bottom() - grad_h + grad_h * t;
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), y0),
+            egui::pos2(rect.right(), (y0 + strip_h + 0.5).min(rect.bottom())),
+        );
+        let alpha = (255.0 * t.powf(1.5)).clamp(0.0, 255.0) as u8;
+        painter.rect_filled(strip, Rounding::ZERO, with_alpha(CARD_BG, alpha));
+    }
+
+    let mut text_x = rect.left() + 16.0;
+    if banner.is_none() {
+        if let Some(tex) = tile {
+            let tile_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 16.0, rect.bottom() - 16.0 - 56.0),
+                Vec2::splat(56.0),
+            );
+            ui.put(
+                tile_rect,
+                egui::Image::new(tex)
+                    .fit_to_exact_size(Vec2::splat(56.0))
+                    .rounding(Rounding::same(10.0)),
+            );
+            text_x = tile_rect.right() + 12.0;
+        }
+    }
+    ui.painter().text(
+        egui::pos2(text_x, rect.bottom() - 12.0),
+        egui::Align2::LEFT_BOTTOM,
+        game.to_uppercase(),
+        FontId::proportional(27.0),
+        Color32::WHITE,
+    );
+    rect
 }
 
 enum CardAction {
@@ -412,32 +567,31 @@ enum CardAction {
     Enroll,
 }
 
+struct CardTextures<'a> {
+    banner: Option<&'a egui::TextureHandle>,
+    tile: Option<&'a egui::TextureHandle>,
+}
+
 fn quest_card(
     ui: &mut egui::Ui,
     q: &QuestItem,
-    tex: Option<&egui::TextureHandle>,
+    tex: CardTextures<'_>,
     is_running: bool,
     any_running: bool,
     speed: u32,
 ) -> Option<CardAction> {
     let kind = q.kind();
     let kind_color = kind_badge_color(kind);
-    let accent = if is_running {
+    let status_color = if is_running {
         GREEN
     } else {
         status_accent(q.status)
     };
-    let bar_color = if q.status == QuestStatus::Completed {
-        GREEN
-    } else if kind == QuestKind::Video {
-        SKY
-    } else {
-        ACCENT
-    };
+    let game = q.game_title.as_deref().unwrap_or(&q.name).to_string();
     let mut action = None;
 
     let card = egui::Frame::none()
-        .fill(SURFACE)
+        .fill(CARD_BG)
         .stroke(Stroke::new(
             1.0_f32,
             if is_running {
@@ -447,104 +601,153 @@ fn quest_card(
             },
         ))
         .rounding(Rounding::same(14.0))
-        .inner_margin(egui::Margin {
-            left: 20.0,
-            right: 14.0,
-            top: 12.0,
-            bottom: 12.0,
-        })
+        .inner_margin(0.0)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                thumbnail(ui, tex, &q.name, kind_color);
-                ui.add_space(4.0);
+            let width = ui.available_width();
+            let banner_rect = draw_banner(ui, width, tex.banner, tex.tile, &game, kind_color);
 
-                let mid_w = (ui.available_width() - ACTION_BTN_W - 14.0).max(160.0);
-                ui.vertical(|ui| {
-                    ui.set_width(mid_w);
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.add(
-                        egui::Label::new(RichText::new(&q.name).size(15.5).color(TEXT).strong())
-                            .truncate(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                    banner_rect.min + Vec2::new(12.0, 10.0),
+                    Vec2::new(width - 24.0, 24.0),
+                )),
+                |ui| {
+                    ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        pill(ui, kind.label(), kind_color, with_alpha(kind_color, 36));
-                        let status_label = if is_running {
-                            "RUNNING"
-                        } else {
-                            q.status.label()
-                        };
-                        let status_color = status_accent(q.status);
                         pill(
                             ui,
-                            &status_label.to_uppercase(),
-                            if is_running { GREEN } else { status_color },
-                            with_alpha(if is_running { GREEN } else { status_color }, 36),
+                            kind.label(),
+                            Color32::WHITE,
+                            with_alpha(kind_color, 215),
                         );
-                        if let Some(reward) = &q.reward_label {
-                            pill(ui, reward, AMBER, with_alpha(AMBER, 34));
-                        }
-                    });
-                    if q.needed > 0 {
-                        let frac = q.progress_ratio();
-                        let pct = (frac * 100.0).round() as i32;
-                        progress_bar(ui, frac, bar_color, &format!("{pct}%"));
-                        let left = q.needed - q.done;
-                        let detail = if left > 0 {
-                            format!(
-                                "{} of {}  ·  {} left",
-                                fmt_secs(q.done),
-                                fmt_secs(q.needed),
-                                fmt_secs(left)
-                            )
+                        let label = if is_running {
+                            "RUNNING".to_string()
                         } else {
-                            format!("{} of {}", fmt_secs(q.needed), fmt_secs(q.needed))
+                            q.status.label().to_uppercase()
                         };
-                        ui.label(RichText::new(detail).small().color(TEXT_DIM));
-                    }
-                });
+                        pill(ui, &label, Color32::WHITE, with_alpha(status_color, 215));
+                    });
+                },
+            );
 
-                ui.vertical(|ui| {
-                    ui.set_width(ACTION_BTN_W);
-                    ui.add_space(((THUMB_SIZE - 34.0) / 2.0).max(0.0));
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 16.0,
+                    right: 16.0,
+                    top: 8.0,
+                    bottom: 16.0,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_height(BODY_MIN_H);
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(publisher) = &q.publisher {
+                            ui.label(RichText::new("Promoted by:").color(TEXT_DIM));
+                            verified_badge(ui);
+                            ui.label(RichText::new(publisher).color(TEXT).strong());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(ends) = q.ends_label() {
+                                ui.label(RichText::new(format!("Ends {ends}")).color(TEXT_DIM));
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        reward_ring(ui, q.progress_ratio(), q.status == QuestStatus::Completed);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                RichText::new(format!("{} QUEST", game.to_uppercase()))
+                                    .size(11.0)
+                                    .color(ACCENT_HI)
+                                    .strong(),
+                            );
+                            let reward_text = q
+                                .reward_label
+                                .as_deref()
+                                .map_or_else(|| "Reward".to_string(), str::to_string);
+                            ui.label(
+                                RichText::new(format!("Claim {reward_text}"))
+                                    .size(17.0)
+                                    .color(TEXT)
+                                    .strong(),
+                            );
+
+                            let (before, name, after) =
+                                quest_blurb(kind, &game, q.needed, q.reward_label.as_deref());
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = ui.available_width();
+                            let font = FontId::proportional(12.5);
+                            let normal = egui::TextFormat {
+                                font_id: font.clone(),
+                                color: TEXT_DIM,
+                                ..Default::default()
+                            };
+                            let link = egui::TextFormat {
+                                font_id: font,
+                                color: Color32::from_rgb(0, 150, 255),
+                                ..Default::default()
+                            };
+                            job.append(&before, 0.0, normal.clone());
+                            job.append(&name, 0.0, link);
+                            job.append(&after, 0.0, normal);
+                            ui.label(job);
+
+                            if q.needed > 0 {
+                                let left = q.needed - q.done;
+                                let detail = if left > 0 {
+                                    format!(
+                                        "{} of {}  ·  {} left",
+                                        fmt_secs(q.done),
+                                        fmt_secs(q.needed),
+                                        fmt_secs(left)
+                                    )
+                                } else {
+                                    format!("{} of {}", fmt_secs(q.needed), fmt_secs(q.needed))
+                                };
+                                ui.label(RichText::new(detail).small().color(TEXT_FAINT));
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
                     if q.is_runnable() {
                         if is_running {
-                            if action_button(ui, "Stop Quest", RED, true).clicked() {
+                            if card_button(ui, "Stop Quest", Some(RED), true).clicked() {
                                 action = Some(CardAction::Stop);
                             }
                         } else {
                             let label = if q.is_video() {
-                                format!("Run  ({speed}x)")
+                                format!("Run Video ({speed}x)")
                             } else {
                                 "Run Quest".to_string()
                             };
-                            if action_button(ui, &label, GREEN, !any_running).clicked() {
+                            if card_button(ui, &label, None, !any_running).clicked() {
                                 action = Some(CardAction::Run);
                             }
                         }
-                    } else if q.status == QuestStatus::Available
-                        && action_button(ui, "Accept Quest", ACCENT, true).clicked()
-                    {
-                        action = Some(CardAction::Enroll);
+                    } else if q.status == QuestStatus::Available {
+                        if card_button(ui, "Accept Quest", Some(ACCENT), true).clicked() {
+                            action = Some(CardAction::Enroll);
+                        }
+                    } else {
+                        card_button(ui, q.status.label(), None, false);
                     }
                 });
-            });
         });
 
-    let rect = card.response.rect;
-    let painter = ui.painter();
-    painter.rect_filled(
-        egui::Rect::from_min_size(
-            rect.min + Vec2::new(8.0, 14.0),
-            Vec2::new(4.0, (rect.height() - 28.0).max(4.0)),
-        ),
-        Rounding::same(2.0),
-        accent,
-    );
     if card.response.hovered() {
-        painter.rect_stroke(
-            rect,
+        ui.painter().rect_stroke(
+            card.response.rect,
             Rounding::same(14.0),
             Stroke::new(1.0_f32, with_alpha(ACCENT_HI, 120)),
         );
@@ -808,6 +1011,13 @@ impl eframe::App for QuestApp {
                         if resp.changed() {
                             search_changed = true;
                         }
+                        if let Some(t) = &self.synced_at {
+                            ui.label(
+                                RichText::new(format!("Synced {t}"))
+                                    .small()
+                                    .color(TEXT_FAINT),
+                            );
+                        }
                     });
                 });
 
@@ -993,32 +1203,51 @@ impl eframe::App for QuestApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        for &idx in &self.filtered_indices {
-                            let q = &self.quests[idx];
-                            let is_this_running =
-                                self.running_quest_id.as_deref() == Some(q.id.as_str());
-                            let picked = ui
-                                .push_id(&q.id, |ui| {
-                                    quest_card(
-                                        ui,
-                                        q,
-                                        self.textures.get(&q.id),
-                                        is_this_running,
-                                        any_running,
-                                        self.video_speed,
-                                    )
-                                })
-                                .inner;
-                            match picked {
-                                Some(CardAction::Run) => action_run = Some(q.clone()),
-                                Some(CardAction::Stop) => action_stop = true,
-                                Some(CardAction::Enroll) => {
-                                    action_enroll = Some((q.id.clone(), q.name.clone()));
+                        ui.add_space(6.0);
+                        let avail = (ui.available_width() - 6.0).max(CARD_MIN_W);
+                        let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor()
+                            as usize)
+                            .max(1);
+                        let card_w =
+                            ((avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+                        for chunk in self.filtered_indices.chunks(cols) {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = CARD_GAP;
+                                for &idx in chunk {
+                                    let q = &self.quests[idx];
+                                    let is_this_running =
+                                        self.running_quest_id.as_deref() == Some(q.id.as_str());
+                                    let banner_key = format!("{}#banner", q.id);
+                                    let picked = ui
+                                        .vertical(|ui| {
+                                            ui.set_width(card_w);
+                                            ui.push_id(&q.id, |ui| {
+                                                quest_card(
+                                                    ui,
+                                                    q,
+                                                    CardTextures {
+                                                        banner: self.textures.get(&banner_key),
+                                                        tile: self.textures.get(&q.id),
+                                                    },
+                                                    is_this_running,
+                                                    any_running,
+                                                    self.video_speed,
+                                                )
+                                            })
+                                            .inner
+                                        })
+                                        .inner;
+                                    match picked {
+                                        Some(CardAction::Run) => action_run = Some(q.clone()),
+                                        Some(CardAction::Stop) => action_stop = true,
+                                        Some(CardAction::Enroll) => {
+                                            action_enroll = Some((q.id.clone(), q.name.clone()));
+                                        }
+                                        None => {}
+                                    }
                                 }
-                                None => {}
-                            }
-                            ui.add_space(4.0);
+                            });
+                            ui.add_space(CARD_GAP);
                         }
                     });
             });
@@ -1071,7 +1300,8 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_secs;
+    use super::{fmt_secs, minutes_label, quest_blurb};
+    use crate::logic::QuestKind;
 
     #[test]
     fn fmt_secs_formats_each_range() {
@@ -1082,5 +1312,21 @@ mod tests {
         assert_eq!(fmt_secs(125), "2m 05s");
         assert_eq!(fmt_secs(3600), "1h 00m");
         assert_eq!(fmt_secs(3725), "1h 02m");
+    }
+
+    #[test]
+    fn minutes_label_rounds_and_pluralizes() {
+        assert_eq!(minutes_label(900), "15 minutes");
+        assert_eq!(minutes_label(60), "1 minute");
+        assert_eq!(minutes_label(45), "45 seconds");
+    }
+
+    #[test]
+    fn game_blurb_matches_discord_wording() {
+        let (a, b, c) = quest_blurb(QuestKind::Game, "STALZONE", 900, Some("700 Orbs"));
+        assert_eq!(
+            format!("{a}{b}{c}"),
+            "Play STALZONE for 15 minutes with your Discord client open and win 700 Orbs."
+        );
     }
 }
