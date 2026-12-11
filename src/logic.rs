@@ -819,6 +819,21 @@ pub fn spawn_load_quests(
     });
 }
 
+fn format_api_error(
+    action: &str,
+    quest_name: &str,
+    status: reqwest::StatusCode,
+    detail: &str,
+) -> String {
+    if detail.contains("captcha-required") {
+        format!(
+            "{quest_name}: Discord requires an hCaptcha check for {action} — please complete it directly inside Discord."
+        )
+    } else {
+        format!("{action} failed (HTTP {status}): {detail}")
+    }
+}
+
 pub fn spawn_enroll_quest(
     token: String,
     net: NetworkConfig,
@@ -856,7 +871,7 @@ pub fn spawn_enroll_quest(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Enroll failed (HTTP {status}): {detail}")),
+                    BgEvent::Error(format_api_error("Enroll", &quest_name, status, &detail)),
                 );
             }
             Err(e) => {
@@ -907,7 +922,7 @@ pub fn spawn_claim_reward(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Claim failed (HTTP {status}): {detail}")),
+                    BgEvent::Error(format_api_error("Claim", &quest_name, status, &detail)),
                 );
             }
             Err(e) => {
