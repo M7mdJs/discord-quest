@@ -889,7 +889,7 @@ pub fn spawn_claim_reward(
 
         let res = client
             .post(format!("{API_BASE}/quests/{quest_id}/claim-reward"))
-            .json(&json!({ "platform": 0 }))
+            .json(&json!({ "platform": 0, "location": 11 }))
             .send();
 
         match res {
