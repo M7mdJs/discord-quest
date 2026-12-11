@@ -4,10 +4,11 @@ mod logic;
 
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Rounding, Stroke, Vec2};
 use logic::{
-    detect_discord_token, filter_and_sort_indices, spawn_enroll_quest, spawn_load_quests,
-    spawn_run_quest, BgEvent, QuestItem, QuestKind, QuestStatus, SortMode, Tab, TypeFilter,
+    detect_all_discord_tokens, filter_and_sort_indices, spawn_claim_reward, spawn_enroll_quest,
+    spawn_load_quests, spawn_run_queue, BgEvent, DetectedToken, NetworkConfig, QuestItem,
+    QuestKind, QuestStatus, SortMode, Tab, TypeFilter, LOCALES,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -41,10 +42,14 @@ const MAX_LOG_LINES: usize = 200;
 
 struct QuestApp {
     token: String,
+    detected_tokens: Vec<DetectedToken>,
     show_token: bool,
+    net: NetworkConfig,
+    show_network: bool,
     tab: Tab,
     type_filter: TypeFilter,
     sort_mode: SortMode,
+    hide_expired: bool,
     video_speed: u32,
     search: String,
     quests: Vec<QuestItem>,
@@ -66,15 +71,21 @@ impl QuestApp {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let mut logs = Vec::new();
+        let detected_tokens = detect_all_discord_tokens();
         let token = env::var("DISCORD_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                let detected = detect_discord_token();
-                if detected.is_some() {
-                    logs.push("Auto-detected Discord token from local client.".to_string());
+                if let Some(first) = detected_tokens.first() {
+                    logs.push(format!(
+                        "Auto-detected {} token ({} client(s) found).",
+                        first.label,
+                        detected_tokens.len()
+                    ));
+                    Some(first.token.clone())
+                } else {
+                    None
                 }
-                detected
             })
             .unwrap_or_default();
 
@@ -86,10 +97,14 @@ impl QuestApp {
 
         Self {
             token,
+            detected_tokens,
             show_token: false,
+            net: NetworkConfig::default(),
+            show_network: false,
             tab: Tab::All,
             type_filter: TypeFilter::All,
             sort_mode: SortMode::ActiveFirst,
+            hide_expired: true,
             video_speed: 3,
             search: String::new(),
             quests: Vec::new(),
@@ -121,12 +136,14 @@ impl QuestApp {
             self.tab,
             self.type_filter,
             self.sort_mode,
+            self.hide_expired,
             &self.search,
         );
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         let mut filter_dirty = false;
+        let mut should_refresh = false;
         while let Ok(evt) = self.rx.try_recv() {
             match evt {
                 BgEvent::Log(msg) => self.push_log(msg),
@@ -152,6 +169,9 @@ impl QuestApp {
                     );
                     self.textures.insert(img.quest_id, tex);
                 }
+                BgEvent::QuestStarted { quest_id } => {
+                    self.running_quest_id = Some(quest_id);
+                }
                 BgEvent::ProgressUpdated {
                     quest_id,
                     done,
@@ -171,13 +191,22 @@ impl QuestApp {
                         filter_dirty = true;
                     }
                 }
+                BgEvent::RewardClaimed { quest_id } => {
+                    if let Some(q) = self.quests.iter_mut().find(|item| item.id == quest_id) {
+                        q.claimed = true;
+                    }
+                }
                 BgEvent::QuestFinished => {
                     self.running_quest_id = None;
+                    should_refresh = true;
                 }
             }
         }
         if filter_dirty {
             self.rebuild_filter();
+        }
+        if should_refresh && !self.token.trim().is_empty() {
+            self.trigger_load_quests(ctx);
         }
     }
 
@@ -188,8 +217,11 @@ impl QuestApp {
 
     fn trigger_load_quests(&mut self, ctx: &egui::Context) {
         self.last_error = None;
+        let prev_ids: HashSet<String> = self.quests.iter().map(|q| q.id.clone()).collect();
         spawn_load_quests(
             self.token.clone(),
+            self.net.clone(),
+            prev_ids,
             self.tx.clone(),
             Self::repaint_notifier(ctx),
         );
@@ -577,6 +609,7 @@ enum CardAction {
     Run,
     Stop,
     Enroll,
+    Claim,
 }
 
 struct CardTextures<'a> {
@@ -637,6 +670,9 @@ fn quest_card(
                     q.status.label().to_uppercase()
                 };
                 pill(ui, &label, Color32::WHITE, with_alpha(status_color, 215));
+                if q.is_new {
+                    pill(ui, "NEW", Color32::WHITE, with_alpha(ORANGE, 230));
+                }
             });
 
             egui::Frame::none()
@@ -761,8 +797,17 @@ fn quest_card(
                         if card_button(ui, "Accept Quest", Some(ACCENT), true).clicked() {
                             action = Some(CardAction::Enroll);
                         }
+                    } else if q.can_claim() {
+                        if card_button(ui, "Claim Reward", Some(GREEN), true).clicked() {
+                            action = Some(CardAction::Claim);
+                        }
                     } else {
-                        card_button(ui, q.status.label(), None, false);
+                        let done_label = if q.claimed {
+                            "Claimed"
+                        } else {
+                            q.status.label()
+                        };
+                        card_button(ui, done_label, None, false);
                     }
                 });
         });
@@ -821,7 +866,10 @@ impl eframe::App for QuestApp {
         let prev_tab = self.tab;
         let prev_type = self.type_filter;
         let prev_sort = self.sort_mode;
+        let prev_hide_expired = self.hide_expired;
         let mut search_changed = false;
+        let mut action_run_all = false;
+        let mut action_stop = false;
 
         egui::TopBottomPanel::top("header_panel")
             .frame(
@@ -942,18 +990,58 @@ impl eframe::App for QuestApp {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    if let Some(tok) = detect_discord_token() {
-                                        self.token = tok;
+                                    let found = detect_all_discord_tokens();
+                                    if let Some(first) = found.first() {
+                                        let label = first.label.clone();
+                                        let count = found.len();
+                                        self.token = first.token.clone();
+                                        self.detected_tokens = found;
                                         self.last_error = None;
-                                        self.push_log("Auto-detected Discord token.".to_string());
+                                        self.push_log(format!(
+                                            "Auto-detected {label} token ({count} client(s) found).",
+                                        ));
                                         self.trigger_load_quests(ctx);
                                     } else {
+                                        self.detected_tokens.clear();
                                         let msg =
                                             "Could not auto-detect token from local Discord app."
                                                 .to_string();
                                         self.push_log(msg.clone());
                                         self.last_error = Some(msg);
                                     }
+                                }
+                                if chip_button(ui, self.show_network, "Region / Proxy", false)
+                                    .clicked()
+                                {
+                                    self.show_network = !self.show_network;
+                                }
+                                if self.detected_tokens.len() > 1 {
+                                    let selected_label = self
+                                        .detected_tokens
+                                        .iter()
+                                        .find(|d| d.token == self.token)
+                                        .map_or("Account", |d| d.label.as_str());
+                                    egui::ComboBox::from_id_salt("account_combo")
+                                        .selected_text(selected_label)
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            let mut picked = None;
+                                            for dt in &self.detected_tokens {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.token == dt.token,
+                                                        &dt.label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    picked = Some(dt.token.clone());
+                                                }
+                                            }
+                                            if let Some(tok) = picked {
+                                                self.token = tok;
+                                                self.trigger_load_quests(ctx);
+                                            }
+                                        });
                                 }
                                 if ui
                                     .add(
@@ -980,6 +1068,68 @@ impl eframe::App for QuestApp {
                             });
                         });
                     });
+
+                if self.show_network {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("LOCALE")
+                                        .size(10.5)
+                                        .color(TEXT_FAINT)
+                                        .strong(),
+                                );
+                                let loc_name = LOCALES
+                                    .iter()
+                                    .find(|(code, _)| *code == self.net.locale)
+                                    .map_or(self.net.locale.as_str(), |(_, name)| *name);
+                                egui::ComboBox::from_id_salt("locale_combo")
+                                    .selected_text(loc_name)
+                                    .width(135.0)
+                                    .show_ui(ui, |ui| {
+                                        for (code, name) in LOCALES {
+                                            ui.selectable_value(
+                                                &mut self.net.locale,
+                                                (*code).to_string(),
+                                                format!("{name} ({code})"),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("PROXY")
+                                        .size(10.5)
+                                        .color(TEXT_FAINT)
+                                        .strong(),
+                                );
+                                let proxy_w = (ui.available_width() - 95.0).max(120.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.net.proxy_url)
+                                        .desired_width(proxy_w)
+                                        .margin(egui::Margin::symmetric(8.0, 5.0))
+                                        .hint_text("Optional HTTP proxy (e.g. http://127.0.0.1:7890)"),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new("Apply")
+                                            .fill(ACCENT)
+                                            .min_size(Vec2::new(72.0, 28.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.trigger_load_quests(ctx);
+                                }
+                            });
+                        });
+                }
 
                 if let Some(err_msg) = self.last_error.clone() {
                     ui.add_space(2.0);
@@ -1071,7 +1221,42 @@ impl eframe::App for QuestApp {
                             }
                         });
 
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.hide_expired, "Hide Expired");
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if any_running {
+                            let stop_all = egui::Button::new(
+                                RichText::new("Stop Queue").color(Color32::WHITE).strong(),
+                            )
+                            .fill(RED)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 24.0));
+                            if ui
+                                .add(stop_all)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action_stop = true;
+                            }
+                        } else if acc_count > 0 {
+                            let run_all = egui::Button::new(
+                                RichText::new(format!("Run All ({acc_count})"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(GREEN)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 24.0));
+                            if ui
+                                .add(run_all)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action_run_all = true;
+                            }
+                        }
+                        ui.add_space(6.0);
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for spd in [5_u32, 4, 3, 2, 1] {
                             if chip_button(ui, self.video_speed == spd, &format!("{spd}x"), true)
@@ -1089,6 +1274,7 @@ impl eframe::App for QuestApp {
         if self.tab != prev_tab
             || self.type_filter != prev_type
             || self.sort_mode != prev_sort
+            || self.hide_expired != prev_hide_expired
             || search_changed
         {
             self.rebuild_filter();
@@ -1161,8 +1347,8 @@ impl eframe::App for QuestApp {
             });
 
         let mut action_run: Option<QuestItem> = None;
-        let mut action_stop = false;
         let mut action_enroll: Option<(String, String)> = None;
+        let mut action_claim: Option<(String, String)> = None;
         let mut action_reset = false;
 
         egui::CentralPanel::default()
@@ -1265,6 +1451,9 @@ impl eframe::App for QuestApp {
                                         Some(CardAction::Enroll) => {
                                             action_enroll = Some((q.id.clone(), q.name.clone()));
                                         }
+                                        Some(CardAction::Claim) => {
+                                            action_claim = Some((q.id.clone(), q.name.clone()));
+                                        }
                                         None => {}
                                     }
                                 }
@@ -1277,17 +1466,48 @@ impl eframe::App for QuestApp {
         if action_reset {
             self.tab = Tab::All;
             self.type_filter = TypeFilter::All;
+            self.hide_expired = false;
             self.search.clear();
             self.rebuild_filter();
         }
         if action_stop {
             self.stop_flag.store(true, Ordering::Relaxed);
         }
-        if let Some(q) = action_run {
+        if action_run_all {
+            let queue: Vec<QuestItem> = self
+                .filtered_indices
+                .iter()
+                .map(|&i| &self.quests[i])
+                .filter(|q| q.is_runnable())
+                .cloned()
+                .collect();
+            let queue = if queue.is_empty() {
+                self.quests
+                    .iter()
+                    .filter(|q| q.is_runnable())
+                    .cloned()
+                    .collect()
+            } else {
+                queue
+            };
+            if let Some(first) = queue.first() {
+                self.running_quest_id = Some(first.id.clone());
+                spawn_run_queue(
+                    self.token.clone(),
+                    self.net.clone(),
+                    queue,
+                    self.video_speed,
+                    self.stop_flag.clone(),
+                    self.tx.clone(),
+                    Self::repaint_notifier(ctx),
+                );
+            }
+        } else if let Some(q) = action_run {
             self.running_quest_id = Some(q.id.clone());
-            spawn_run_quest(
+            spawn_run_queue(
                 self.token.clone(),
-                q,
+                self.net.clone(),
+                vec![q],
                 self.video_speed,
                 self.stop_flag.clone(),
                 self.tx.clone(),
@@ -1297,6 +1517,17 @@ impl eframe::App for QuestApp {
         if let Some((qid, qname)) = action_enroll {
             spawn_enroll_quest(
                 self.token.clone(),
+                self.net.clone(),
+                qid,
+                qname,
+                self.tx.clone(),
+                Self::repaint_notifier(ctx),
+            );
+        }
+        if let Some((qid, qname)) = action_claim {
+            spawn_claim_reward(
+                self.token.clone(),
+                self.net.clone(),
                 qid,
                 qname,
                 self.tx.clone(),

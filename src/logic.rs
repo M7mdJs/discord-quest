@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::Proxy;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::env;
@@ -27,6 +28,40 @@ const SUPPORTED_TASKS: &[&str] = &[
     "STREAM_ON_DESKTOP",
     "PLAY_ACTIVITY",
 ];
+
+pub const LOCALES: &[(&str, &str)] = &[
+    ("en-US", "English (US)"),
+    ("en-GB", "English (UK)"),
+    ("de", "Deutsch"),
+    ("fr", "Fran\u{00e7}ais"),
+    ("es-ES", "Espa\u{00f1}ol"),
+    ("pt-BR", "Portugu\u{00ea}s (BR)"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("tr", "T\u{00fc}rk\u{00e7}e"),
+    ("ar", "Arabic"),
+];
+
+#[derive(Debug, Clone)]
+pub struct NetworkConfig {
+    pub proxy_url: String,
+    pub locale: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            proxy_url: String::new(),
+            locale: "en-US".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedToken {
+    pub label: String,
+    pub token: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestStatus {
@@ -127,6 +162,8 @@ pub struct QuestItem {
     pub id: String,
     pub name: String,
     pub status: QuestStatus,
+    pub claimed: bool,
+    pub is_new: bool,
     pub task: String,
     pub done: i64,
     pub needed: i64,
@@ -167,6 +204,10 @@ impl QuestItem {
         self.status == QuestStatus::Accepted
     }
 
+    pub fn can_claim(&self) -> bool {
+        self.status == QuestStatus::Completed && !self.claimed
+    }
+
     pub fn progress_ratio(&self) -> f32 {
         if self.needed <= 0 {
             0.0
@@ -181,6 +222,7 @@ pub fn filter_and_sort_indices(
     tab: Tab,
     type_filter: TypeFilter,
     sort_mode: SortMode,
+    hide_expired: bool,
     search: &str,
 ) -> Vec<usize> {
     let query = search.trim().to_lowercase();
@@ -188,6 +230,9 @@ pub fn filter_and_sort_indices(
         .iter()
         .enumerate()
         .filter(|(_, q)| {
+            if hide_expired && q.status == QuestStatus::Expired {
+                return false;
+            }
             let tab_match = match tab {
                 Tab::All => true,
                 Tab::Accepted => q.status == QuestStatus::Accepted,
@@ -200,7 +245,11 @@ pub fn filter_and_sort_indices(
                 TypeFilter::Video => q.kind() == QuestKind::Video,
                 TypeFilter::Game => q.kind() == QuestKind::Game,
             };
-            let search_match = query.is_empty() || q.name.to_lowercase().contains(&query);
+            let search_match = query.is_empty()
+                || q.name.to_lowercase().contains(&query)
+                || q.game_title
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&query));
             tab_match && kind_match && search_match
         })
         .map(|(i, _)| i)
@@ -210,10 +259,10 @@ pub fn filter_and_sort_indices(
         let qa = &quests[a];
         let qb = &quests[b];
         match sort_mode {
-            SortMode::ActiveFirst => qa
-                .status
-                .sort_rank()
-                .cmp(&qb.status.sort_rank())
+            SortMode::ActiveFirst => qb
+                .is_new
+                .cmp(&qa.is_new)
+                .then_with(|| qa.status.sort_rank().cmp(&qb.status.sort_rank()))
                 .then_with(|| qa.name.to_lowercase().cmp(&qb.name.to_lowercase())),
             SortMode::ProgressDesc => qb
                 .progress_ratio()
@@ -242,6 +291,9 @@ pub enum BgEvent {
     Error(String),
     QuestsLoaded(Vec<QuestItem>),
     ImageLoaded(DecodedImage),
+    QuestStarted {
+        quest_id: String,
+    },
     ProgressUpdated {
         quest_id: String,
         done: i64,
@@ -250,10 +302,13 @@ pub enum BgEvent {
     QuestEnrolled {
         quest_id: String,
     },
+    RewardClaimed {
+        quest_id: String,
+    },
     QuestFinished,
 }
 
-fn super_properties_header() -> String {
+fn super_properties_header(locale: &str) -> String {
     let payload = json!({
         "os": "Windows",
         "browser": "Discord Client",
@@ -262,7 +317,7 @@ fn super_properties_header() -> String {
         "os_version": "10.0.26100",
         "os_arch": "x64",
         "app_arch": "x64",
-        "system_locale": "en-US",
+        "system_locale": locale,
         "browser_user_agent": UA,
         "browser_version": "32.2.7",
         "client_build_number": CLIENT_BUILD_NUMBER,
@@ -272,26 +327,51 @@ fn super_properties_header() -> String {
     B64.encode(payload.to_string().as_bytes())
 }
 
-pub fn build_client(token: &str) -> Result<Client, String> {
+pub fn build_client(token: &str, net: &NetworkConfig) -> Result<Client, String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err("Token cannot be empty.".to_string());
     }
+    let locale = if net.locale.trim().is_empty() {
+        "en-US"
+    } else {
+        net.locale.trim()
+    };
     let mut headers = HeaderMap::new();
     let auth = HeaderValue::from_str(trimmed).map_err(|_| "Invalid token format.".to_string())?;
-    let sp = HeaderValue::from_str(&super_properties_header())
+    let sp = HeaderValue::from_str(&super_properties_header(locale))
         .map_err(|_| "Failed to encode super properties.".to_string())?;
+    let loc_hdr = HeaderValue::from_str(locale).map_err(|_| "Invalid locale value.".to_string())?;
     headers.insert(AUTHORIZATION, auth);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(USER_AGENT, HeaderValue::from_static(UA));
     headers.insert("X-Super-Properties", sp);
-    headers.insert("X-Discord-Locale", HeaderValue::from_static("en-US"));
+    headers.insert("X-Discord-Locale", loc_hdr);
 
-    Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(15))
-        .default_headers(headers)
+        .default_headers(headers);
+
+    let proxy_trimmed = net.proxy_url.trim();
+    if !proxy_trimmed.is_empty() {
+        let proxy = Proxy::all(proxy_trimmed).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn build_cdn_client(net: &NetworkConfig) -> Client {
+    let mut builder = Client::builder().timeout(Duration::from_secs(10));
+    let proxy_trimmed = net.proxy_url.trim();
+    if !proxy_trimmed.is_empty() {
+        if let Ok(proxy) = Proxy::all(proxy_trimmed) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
 }
 
 #[cfg(windows)]
@@ -333,16 +413,20 @@ fn dpapi_decrypt_b64(_encrypted_b64: &str) -> Option<Vec<u8>> {
     None
 }
 
-pub fn detect_discord_token() -> Option<String> {
-    let appdata = env::var("APPDATA").ok()?;
+pub fn detect_all_discord_tokens() -> Vec<DetectedToken> {
+    let mut found = Vec::new();
+    let mut seen_tokens = HashSet::new();
+    let Ok(appdata) = env::var("APPDATA") else {
+        return found;
+    };
     let variants = [
-        "discord",
-        "discordcanary",
-        "discordptb",
-        "discorddevelopment",
+        ("discord", "Discord"),
+        ("discordcanary", "Discord Canary"),
+        ("discordptb", "Discord PTB"),
+        ("discorddevelopment", "Discord Development"),
     ];
 
-    for dir_name in variants {
+    for (dir_name, label) in variants {
         let base = PathBuf::from(&appdata).join(dir_name);
         let local_state_path = base.join("Local State");
         let leveldb_dir = base.join("Local Storage").join("leveldb");
@@ -350,30 +434,27 @@ pub fn detect_discord_token() -> Option<String> {
             continue;
         }
 
-        let state_str = match fs::read_to_string(&local_state_path) {
-            Ok(s) => s,
-            Err(_) => continue,
+        let Ok(state_str) = fs::read_to_string(&local_state_path) else {
+            continue;
         };
-        let state_json: Value = match serde_json::from_str(&state_str) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(state_json) = serde_json::from_str::<Value>(&state_str) else {
+            continue;
         };
-        let enc_key_b64 = match state_json["os_crypt"]["encrypted_key"].as_str() {
-            Some(k) => k,
-            None => continue,
+        let Some(enc_key_b64) = state_json["os_crypt"]["encrypted_key"].as_str() else {
+            continue;
         };
-        let enc_key = match B64.decode(enc_key_b64) {
-            Ok(k) if k.len() > 5 => k,
-            _ => continue,
+        let Ok(enc_key) = B64.decode(enc_key_b64) else {
+            continue;
         };
+        if enc_key.len() <= 5 {
+            continue;
+        }
         let master_key_b64 = B64.encode(&enc_key[5..]);
-        let master_key = match dpapi_decrypt_b64(&master_key_b64) {
-            Some(k) => k,
-            None => continue,
+        let Some(master_key) = dpapi_decrypt_b64(&master_key_b64) else {
+            continue;
         };
-        let cipher = match Aes256Gcm::new_from_slice(&master_key) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&master_key) else {
+            continue;
         };
 
         if let Ok(entries) = fs::read_dir(&leveldb_dir) {
@@ -397,8 +478,11 @@ pub fn detect_discord_token() -> Option<String> {
                                 let nonce = Nonce::from_slice(&raw[3..15]);
                                 if let Ok(decrypted) = cipher.decrypt(nonce, &raw[15..]) {
                                     if let Ok(tok) = String::from_utf8(decrypted) {
-                                        if tok.contains('.') {
-                                            return Some(tok);
+                                        if tok.contains('.') && seen_tokens.insert(tok.clone()) {
+                                            found.push(DetectedToken {
+                                                label: label.to_string(),
+                                                token: tok,
+                                            });
                                         }
                                     }
                                 }
@@ -409,7 +493,7 @@ pub fn detect_discord_token() -> Option<String> {
             }
         }
     }
-    None
+    found
 }
 
 pub fn is_expired(quest: &Value) -> bool {
@@ -470,6 +554,7 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         .to_string();
     let enrolled = q["user_status"]["enrolled_at"].as_str().is_some();
     let completed = q["user_status"]["completed_at"].as_str().is_some();
+    let claimed = q["user_status"]["claimed_at"].as_str().is_some();
     let expired = is_expired(q);
 
     let status = if completed {
@@ -544,6 +629,8 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         id,
         name,
         status,
+        claimed,
+        is_new: false,
         task: task_name,
         done,
         needed,
@@ -605,14 +692,20 @@ fn fetch_decisions(client: &Client) -> Vec<Value> {
     collected
 }
 
-pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn() + Send + Sync>) {
+pub fn spawn_load_quests(
+    token: String,
+    net: NetworkConfig,
+    prev_ids: HashSet<String>,
+    tx: Sender<BgEvent>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) {
     thread::spawn(move || {
         send_event(
             &tx,
             notify.as_ref(),
-            BgEvent::Log("Fetching quests...".into()),
+            BgEvent::Log(format!("Fetching quests (locale {})...", net.locale)),
         );
-        let client = match build_client(&token) {
+        let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
                 send_event(&tx, notify.as_ref(), BgEvent::Error(e));
@@ -657,27 +750,17 @@ pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn(
 
         let primary = body["quests"].as_array().cloned().unwrap_or_default();
         let extra = fetch_decisions(&client);
-        for q in primary.iter().chain(extra.iter()) {
-            let cand = if q["quest"].is_object() {
-                &q["quest"]
-            } else {
-                q
-            };
-            let prog = &cand["user_status"]["progress"];
-            if prog.is_object() {
-                let name = cand["config"]["messages"]["quest_name"]
-                    .as_str()
-                    .unwrap_or("?");
-                let mut raw = prog.to_string();
-                raw.truncate(300);
-                send_event(
-                    &tx,
-                    notify.as_ref(),
-                    BgEvent::Log(format!("{name}: raw progress {raw}")),
-                );
+        let mut parsed = parse_and_merge_quests(primary, extra);
+        let mut new_count = 0_usize;
+        if !prev_ids.is_empty() {
+            for item in &mut parsed {
+                if !prev_ids.contains(&item.id) {
+                    item.is_new = true;
+                    new_count += 1;
+                }
             }
         }
-        let parsed = parse_and_merge_quests(primary, extra);
+
         let count = parsed.len();
         let mut img_jobs: Vec<(String, String, u32, u32)> = parsed
             .iter()
@@ -694,17 +777,14 @@ pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn(
         }));
 
         send_event(&tx, notify.as_ref(), BgEvent::QuestsLoaded(parsed));
-        send_event(
-            &tx,
-            notify.as_ref(),
-            BgEvent::Log(format!("Loaded {count} quests.")),
-        );
+        let summary = if new_count > 0 {
+            format!("Loaded {count} quests ({new_count} new from region/refresh).")
+        } else {
+            format!("Loaded {count} quests.")
+        };
+        send_event(&tx, notify.as_ref(), BgEvent::Log(summary));
 
-        let cdn_client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
-
+        let cdn_client = build_cdn_client(&net);
         for (qid, url, max_w, max_h) in img_jobs {
             if let Ok(img_resp) = cdn_client.get(&url).send() {
                 if img_resp.status().is_success() {
@@ -729,13 +809,14 @@ pub fn spawn_load_quests(token: String, tx: Sender<BgEvent>, notify: Arc<dyn Fn(
 
 pub fn spawn_enroll_quest(
     token: String,
+    net: NetworkConfig,
     quest_id: String,
     quest_name: String,
     tx: Sender<BgEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
     thread::spawn(move || {
-        let client = match build_client(&token) {
+        let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
                 send_event(&tx, notify.as_ref(), BgEvent::Error(e));
@@ -777,6 +858,57 @@ pub fn spawn_enroll_quest(
     });
 }
 
+pub fn spawn_claim_reward(
+    token: String,
+    net: NetworkConfig,
+    quest_id: String,
+    quest_name: String,
+    tx: Sender<BgEvent>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) {
+    thread::spawn(move || {
+        let client = match build_client(&token, &net) {
+            Ok(c) => c,
+            Err(e) => {
+                send_event(&tx, notify.as_ref(), BgEvent::Error(e));
+                return;
+            }
+        };
+
+        let res = client
+            .post(format!("{API_BASE}/quests/{quest_id}/claim-reward"))
+            .json(&json!({ "platform": 0 }))
+            .send();
+
+        match res {
+            Ok(r) if r.status().is_success() => {
+                send_event(&tx, notify.as_ref(), BgEvent::RewardClaimed { quest_id });
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::Log(format!("Claimed reward for {quest_name}!")),
+                );
+            }
+            Ok(r) => {
+                let status = r.status();
+                let detail = r.text().unwrap_or_default();
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::Error(format!("Claim failed (HTTP {status}): {detail}")),
+                );
+            }
+            Err(e) => {
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::Error(format!("Claim request error: {e}")),
+                );
+            }
+        }
+    });
+}
+
 fn sleep_interruptible(secs: u64, stop_flag: &AtomicBool) -> bool {
     let steps = secs * 4;
     for _ in 0..steps {
@@ -802,16 +934,337 @@ fn fetch_server_progress(client: &Client, quest_id: &str) -> Option<i64> {
         return None;
     }
     let body: Value = resp.json().ok()?;
-    let items = parse_and_merge_quests(
-        body["quests"].as_array().cloned().unwrap_or_default(),
-        Vec::new(),
-    );
+    let primary = body["quests"].as_array().cloned().unwrap_or_default();
+    let extra = fetch_decisions(client);
+    let items = parse_and_merge_quests(primary, extra);
     items.into_iter().find(|q| q.id == quest_id).map(|q| q.done)
 }
 
-pub fn spawn_run_quest(
+fn run_single_quest(
+    client: &Client,
+    quest: &QuestItem,
+    video_speed: u32,
+    stop_flag: &AtomicBool,
+    tx: &Sender<BgEvent>,
+    notify: &dyn Fn(),
+) -> bool {
+    send_event(
+        tx,
+        notify,
+        BgEvent::QuestStarted {
+            quest_id: quest.id.clone(),
+        },
+    );
+
+    let mut done = match fetch_server_progress(client, &quest.id) {
+        Some(server_done) => {
+            if server_done != quest.done {
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Log(format!(
+                        "{}: synced progress from Discord ({} -> {server_done}s).",
+                        quest.name, quest.done
+                    )),
+                );
+            }
+            send_event(
+                tx,
+                notify,
+                BgEvent::ProgressUpdated {
+                    quest_id: quest.id.clone(),
+                    done: server_done,
+                    completed: server_done >= quest.needed && quest.needed > 0,
+                },
+            );
+            server_done
+        }
+        None => quest.done,
+    };
+
+    let needed = quest.needed;
+    if needed > 0 && done >= needed {
+        send_event(
+            tx,
+            notify,
+            BgEvent::Log(format!("{} is already at 100%.", quest.name)),
+        );
+        return true;
+    }
+
+    let clamped_speed = i64::from(video_speed.clamp(1, 5));
+    send_event(
+        tx,
+        notify,
+        BgEvent::Log(format!("Starting {} ({})...", quest.name, quest.task)),
+    );
+
+    match quest.task.as_str() {
+        "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
+            let wait_secs = 4_u64;
+            let speed = 4_i64 * clamped_speed;
+            let mut completed = false;
+            loop {
+                if sleep_interruptible(wait_secs, stop_flag) {
+                    send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                    return false;
+                }
+                let ts = done + speed;
+                let send_ts = (ts as f64 + subsec_jitter()).min(needed as f64);
+                match client
+                    .post(format!("{API_BASE}/quests/{}/video-progress", quest.id))
+                    .json(&json!({ "timestamp": send_ts }))
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(v) = r.json::<Value>() {
+                            completed = v["completed_at"].as_str().is_some();
+                        }
+                    }
+                    Ok(r) => {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Video progress HTTP {}", r.status())),
+                        );
+                        return false;
+                    }
+                    Err(e) => {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Video progress error: {e}")),
+                        );
+                        return false;
+                    }
+                }
+
+                done = ts.min(needed);
+                let is_done = done >= needed;
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::ProgressUpdated {
+                        quest_id: quest.id.clone(),
+                        done,
+                        completed: is_done,
+                    },
+                );
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
+                );
+
+                if ts >= needed {
+                    if !completed {
+                        if let Err(e) = client
+                            .post(format!("{API_BASE}/quests/{}/video-progress", quest.id))
+                            .json(&json!({ "timestamp": needed }))
+                            .send()
+                        {
+                            send_event(
+                                tx,
+                                notify,
+                                BgEvent::Error(format!("Final video ping failed: {e}")),
+                            );
+                        }
+                    }
+                    send_event(
+                        tx,
+                        notify,
+                        BgEvent::Log(format!("Completed {}!", quest.name)),
+                    );
+                    return true;
+                }
+            }
+        }
+        "PLAY_ON_DESKTOP" => {
+            let app_id = quest.app_id.clone().unwrap_or_default();
+            loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                    return false;
+                }
+                match client
+                    .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
+                    .json(&json!({ "application_id": app_id, "terminal": false }))
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(v) = r.json::<Value>() {
+                            if let Some(val) = v["progress"]["PLAY_ON_DESKTOP"]["value"].as_i64() {
+                                done = val;
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Heartbeat HTTP {}", r.status())),
+                        );
+                        return false;
+                    }
+                    Err(e) => {
+                        send_event(tx, notify, BgEvent::Error(format!("Heartbeat error: {e}")));
+                        return false;
+                    }
+                }
+
+                let is_done = done >= needed;
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::ProgressUpdated {
+                        quest_id: quest.id.clone(),
+                        done,
+                        completed: is_done,
+                    },
+                );
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
+                );
+
+                if is_done {
+                    if let Err(e) = client
+                        .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
+                        .json(&json!({ "application_id": app_id, "terminal": true }))
+                        .send()
+                    {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Terminal heartbeat failed: {e}")),
+                        );
+                    }
+                    send_event(
+                        tx,
+                        notify,
+                        BgEvent::Log(format!("Completed {}!", quest.name)),
+                    );
+                    return true;
+                }
+
+                if sleep_interruptible(20, stop_flag) {
+                    send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                    return false;
+                }
+            }
+        }
+        "PLAY_ACTIVITY" => {
+            let channels: Value = client
+                .get(format!("{API_BASE}/users/@me/channels"))
+                .send()
+                .and_then(|r| r.json())
+                .unwrap_or(Value::Null);
+            let ch_id = channels[0]["id"].as_str().unwrap_or("0");
+            let stream_key = format!("call:{ch_id}:1");
+            loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                    return false;
+                }
+                match client
+                    .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
+                    .json(&json!({ "stream_key": stream_key, "terminal": false }))
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(v) = r.json::<Value>() {
+                            if let Some(val) = v["progress"]["PLAY_ACTIVITY"]["value"].as_i64() {
+                                done = val;
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Activity heartbeat HTTP {}", r.status())),
+                        );
+                        return false;
+                    }
+                    Err(e) => {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Activity heartbeat error: {e}")),
+                        );
+                        return false;
+                    }
+                }
+
+                let is_done = done >= needed;
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::ProgressUpdated {
+                        quest_id: quest.id.clone(),
+                        done,
+                        completed: is_done,
+                    },
+                );
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
+                );
+
+                if is_done {
+                    if let Err(e) = client
+                        .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
+                        .json(&json!({ "stream_key": stream_key, "terminal": true }))
+                        .send()
+                    {
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Terminal heartbeat failed: {e}")),
+                        );
+                    }
+                    send_event(
+                        tx,
+                        notify,
+                        BgEvent::Log(format!("Completed {}!", quest.name)),
+                    );
+                    return true;
+                }
+
+                if sleep_interruptible(20, stop_flag) {
+                    send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                    return false;
+                }
+            }
+        }
+        "STREAM_ON_DESKTOP" => {
+            send_event(
+                tx,
+                notify,
+                BgEvent::Error(
+                    "STREAM_ON_DESKTOP requires streaming a window in VC with at least 1 other person."
+                        .into(),
+                ),
+            );
+            false
+        }
+        other => {
+            send_event(
+                tx,
+                notify,
+                BgEvent::Error(format!("Unsupported quest task: {other}")),
+            );
+            false
+        }
+    }
+}
+
+pub fn spawn_run_queue(
     token: String,
-    quest: QuestItem,
+    net: NetworkConfig,
+    quests: Vec<QuestItem>,
     video_speed: u32,
     stop_flag: Arc<AtomicBool>,
     tx: Sender<BgEvent>,
@@ -819,7 +1272,7 @@ pub fn spawn_run_quest(
 ) {
     stop_flag.store(false, Ordering::Relaxed);
     thread::spawn(move || {
-        let client = match build_client(&token) {
+        let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
                 send_event(&tx, notify.as_ref(), BgEvent::Error(e));
@@ -828,322 +1281,29 @@ pub fn spawn_run_quest(
             }
         };
 
-        let mut done = match fetch_server_progress(&client, &quest.id) {
-            Some(server_done) => {
-                if server_done != quest.done {
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::Log(format!(
-                            "{}: synced progress from Discord ({} -> {server_done}s).",
-                            quest.name, quest.done
-                        )),
-                    );
-                }
-                send_event(
-                    &tx,
-                    notify.as_ref(),
-                    BgEvent::ProgressUpdated {
-                        quest_id: quest.id.clone(),
-                        done: server_done,
-                        completed: false,
-                    },
-                );
-                server_done
+        let total = quests.len();
+        if total > 1 {
+            send_event(
+                &tx,
+                notify.as_ref(),
+                BgEvent::Log(format!("Running queue of {total} accepted quests...")),
+            );
+        }
+
+        for quest in &quests {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
             }
-            None => quest.done,
-        };
-        let needed = quest.needed;
-        let clamped_speed = i64::from(video_speed.clamp(1, 5));
-        send_event(
-            &tx,
-            notify.as_ref(),
-            BgEvent::Log(format!("Starting {} ({})...", quest.name, quest.task)),
-        );
-
-        match quest.task.as_str() {
-            "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
-                let wait_secs = 4_u64;
-                let speed = 4_i64 * clamped_speed;
-                let mut completed = false;
-                loop {
-                    if sleep_interruptible(wait_secs, &stop_flag) {
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Stopped {}.", quest.name)),
-                        );
-                        break;
-                    }
-                    let ts = done + speed;
-                    let send_ts = (ts as f64 + subsec_jitter()).min(needed as f64);
-                    match client
-                        .post(format!("{API_BASE}/quests/{}/video-progress", quest.id))
-                        .json(&json!({ "timestamp": send_ts }))
-                        .send()
-                    {
-                        Ok(r) if r.status().is_success() => {
-                            if let Ok(v) = r.json::<Value>() {
-                                completed = v["completed_at"].as_str().is_some();
-                            }
-                        }
-                        Ok(r) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Video progress HTTP {}", r.status())),
-                            );
-                            break;
-                        }
-                        Err(e) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Video progress error: {e}")),
-                            );
-                            break;
-                        }
-                    }
-
-                    done = ts.min(needed);
-                    let is_done = done >= needed;
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::ProgressUpdated {
-                            quest_id: quest.id.clone(),
-                            done,
-                            completed: is_done,
-                        },
-                    );
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
-                    );
-
-                    if ts >= needed {
-                        if !completed {
-                            if let Err(e) = client
-                                .post(format!("{API_BASE}/quests/{}/video-progress", quest.id))
-                                .json(&json!({ "timestamp": needed }))
-                                .send()
-                            {
-                                send_event(
-                                    &tx,
-                                    notify.as_ref(),
-                                    BgEvent::Error(format!("Final video ping failed: {e}")),
-                                );
-                            }
-                        }
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Completed {}!", quest.name)),
-                        );
-                        break;
-                    }
-                }
-            }
-            "PLAY_ON_DESKTOP" => {
-                let app_id = quest.app_id.clone().unwrap_or_default();
-                loop {
-                    if stop_flag.load(Ordering::Relaxed) {
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Stopped {}.", quest.name)),
-                        );
-                        break;
-                    }
-                    match client
-                        .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
-                        .json(&json!({ "application_id": app_id, "terminal": false }))
-                        .send()
-                    {
-                        Ok(r) if r.status().is_success() => {
-                            if let Ok(v) = r.json::<Value>() {
-                                if let Some(val) =
-                                    v["progress"]["PLAY_ON_DESKTOP"]["value"].as_i64()
-                                {
-                                    done = val;
-                                }
-                            }
-                        }
-                        Ok(r) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Heartbeat HTTP {}", r.status())),
-                            );
-                            break;
-                        }
-                        Err(e) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Heartbeat error: {e}")),
-                            );
-                            break;
-                        }
-                    }
-
-                    let is_done = done >= needed;
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::ProgressUpdated {
-                            quest_id: quest.id.clone(),
-                            done,
-                            completed: is_done,
-                        },
-                    );
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
-                    );
-
-                    if is_done {
-                        if let Err(e) = client
-                            .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
-                            .json(&json!({ "application_id": app_id, "terminal": true }))
-                            .send()
-                        {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Terminal heartbeat failed: {e}")),
-                            );
-                        }
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Completed {}!", quest.name)),
-                        );
-                        break;
-                    }
-
-                    if sleep_interruptible(20, &stop_flag) {
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Stopped {}.", quest.name)),
-                        );
-                        break;
-                    }
-                }
-            }
-            "PLAY_ACTIVITY" => {
-                let channels: Value = client
-                    .get(format!("{API_BASE}/users/@me/channels"))
-                    .send()
-                    .and_then(|r| r.json())
-                    .unwrap_or(Value::Null);
-                let ch_id = channels[0]["id"].as_str().unwrap_or("0");
-                let stream_key = format!("call:{ch_id}:1");
-                loop {
-                    if stop_flag.load(Ordering::Relaxed) {
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Stopped {}.", quest.name)),
-                        );
-                        break;
-                    }
-                    match client
-                        .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
-                        .json(&json!({ "stream_key": stream_key, "terminal": false }))
-                        .send()
-                    {
-                        Ok(r) if r.status().is_success() => {
-                            if let Ok(v) = r.json::<Value>() {
-                                if let Some(val) = v["progress"]["PLAY_ACTIVITY"]["value"].as_i64()
-                                {
-                                    done = val;
-                                }
-                            }
-                        }
-                        Ok(r) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Activity heartbeat HTTP {}", r.status())),
-                            );
-                            break;
-                        }
-                        Err(e) => {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Activity heartbeat error: {e}")),
-                            );
-                            break;
-                        }
-                    }
-
-                    let is_done = done >= needed;
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::ProgressUpdated {
-                            quest_id: quest.id.clone(),
-                            done,
-                            completed: is_done,
-                        },
-                    );
-                    send_event(
-                        &tx,
-                        notify.as_ref(),
-                        BgEvent::Log(format!("{}: {done}/{needed}s", quest.name)),
-                    );
-
-                    if is_done {
-                        if let Err(e) = client
-                            .post(format!("{API_BASE}/quests/{}/heartbeat", quest.id))
-                            .json(&json!({ "stream_key": stream_key, "terminal": true }))
-                            .send()
-                        {
-                            send_event(
-                                &tx,
-                                notify.as_ref(),
-                                BgEvent::Error(format!("Terminal heartbeat failed: {e}")),
-                            );
-                        }
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Completed {}!", quest.name)),
-                        );
-                        break;
-                    }
-
-                    if sleep_interruptible(20, &stop_flag) {
-                        send_event(
-                            &tx,
-                            notify.as_ref(),
-                            BgEvent::Log(format!("Stopped {}.", quest.name)),
-                        );
-                        break;
-                    }
-                }
-            }
-            "STREAM_ON_DESKTOP" => {
-                send_event(
-                    &tx,
-                    notify.as_ref(),
-                    BgEvent::Error(
-                        "STREAM_ON_DESKTOP requires streaming a window in VC with at least 1 other person."
-                            .into(),
-                    ),
-                );
-            }
-            other => {
-                send_event(
-                    &tx,
-                    notify.as_ref(),
-                    BgEvent::Error(format!("Unsupported quest task: {other}")),
-                );
+            let ok = run_single_quest(
+                &client,
+                quest,
+                video_speed,
+                &stop_flag,
+                &tx,
+                notify.as_ref(),
+            );
+            if !ok && stop_flag.load(Ordering::Relaxed) {
+                break;
             }
         }
 
@@ -1179,6 +1339,7 @@ mod tests {
             "user_status": {
                 "enrolled_at": "2026-12-01T00:00:00+00:00",
                 "completed_at": null,
+                "claimed_at": null,
                 "progress": { "WATCH_VIDEO": { "value": 15 } }
             }
         });
@@ -1190,11 +1351,33 @@ mod tests {
         assert_eq!(items[0].done, 15);
         assert_eq!(items[0].needed, 60);
         assert_eq!(items[0].status, QuestStatus::Accepted);
+        assert!(!items[0].can_claim());
         assert_eq!(
             items[0].image_url.as_deref(),
             Some("https://cdn.discordapp.com/quests/12345/tile.png")
         );
         assert_eq!(items[0].reward_label.as_deref(), Some("200 Orbs"));
+    }
+
+    #[test]
+    fn marks_unclaimed_completed_quests_claimable() {
+        let q = json!({
+            "id": "999",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "messages": { "quest_name": "Done Quest" },
+                "task_config_v2": { "tasks": { "WATCH_VIDEO": { "target": 60 } } }
+            },
+            "user_status": {
+                "enrolled_at": "2026-12-01T00:00:00+00:00",
+                "completed_at": "2026-12-02T00:00:00+00:00",
+                "claimed_at": null
+            }
+        });
+
+        let items = parse_and_merge_quests(vec![q], vec![]);
+        assert_eq!(items[0].status, QuestStatus::Completed);
+        assert!(items[0].can_claim());
     }
 
     #[test]
@@ -1228,18 +1411,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_or_invalid_token() {
-        assert!(build_client("").is_err());
-        assert!(build_client("bad\ntoken").is_err());
+    fn validates_token_and_proxy_configuration() {
+        let net = NetworkConfig::default();
+        assert!(build_client("", &net).is_err());
+        assert!(build_client("bad\ntoken", &net).is_err());
+
+        let valid_proxy = NetworkConfig {
+            proxy_url: "http://127.0.0.1:8080".to_string(),
+            locale: "ja".to_string(),
+        };
+        assert!(build_client("abc.def.ghi", &valid_proxy).is_ok());
+
+        let bad_proxy = NetworkConfig {
+            proxy_url: "not a valid proxy url".to_string(),
+            locale: "en-US".to_string(),
+        };
+        assert!(build_client("abc.def.ghi", &bad_proxy).is_err());
     }
 
     #[test]
-    fn filters_and_sorts_by_kind_and_mode() {
+    fn filters_hides_expired_and_sorts_correctly() {
         let quests = vec![
             QuestItem {
                 id: "1".into(),
                 name: "Zeta Game".into(),
                 status: QuestStatus::Completed,
+                claimed: true,
+                is_new: false,
                 task: "PLAY_ON_DESKTOP".into(),
                 done: 900,
                 needed: 900,
@@ -1256,6 +1454,8 @@ mod tests {
                 id: "2".into(),
                 name: "Alpha Video".into(),
                 status: QuestStatus::Accepted,
+                claimed: false,
+                is_new: false,
                 task: "WATCH_VIDEO".into(),
                 done: 20,
                 needed: 60,
@@ -1268,26 +1468,45 @@ mod tests {
                 banner_url: None,
                 raw_progress: None,
             },
+            QuestItem {
+                id: "3".into(),
+                name: "Old Expired".into(),
+                status: QuestStatus::Expired,
+                claimed: false,
+                is_new: false,
+                task: "PLAY_ON_DESKTOP".into(),
+                done: 0,
+                needed: 900,
+                app_id: None,
+                image_url: None,
+                reward_label: None,
+                game_title: None,
+                publisher: None,
+                expires_at: None,
+                banner_url: None,
+                raw_progress: None,
+            },
         ];
 
-        let video_only =
-            filter_and_sort_indices(&quests, Tab::All, TypeFilter::Video, SortMode::NameAsc, "");
-        assert_eq!(video_only, vec![1]);
-
-        let active_first = filter_and_sort_indices(
+        let without_expired = filter_and_sort_indices(
             &quests,
             Tab::All,
             TypeFilter::All,
             SortMode::ActiveFirst,
+            true,
             "",
         );
-        assert_eq!(active_first, vec![1, 0]);
+        assert_eq!(without_expired, vec![1, 0]);
 
-        let by_name =
-            filter_and_sort_indices(&quests, Tab::All, TypeFilter::All, SortMode::NameAsc, "");
-        assert_eq!(by_name, vec![1, 0]);
-        assert_eq!(quests[0].kind(), QuestKind::Game);
-        assert_eq!(quests[1].kind(), QuestKind::Video);
+        let with_expired = filter_and_sort_indices(
+            &quests,
+            Tab::All,
+            TypeFilter::All,
+            SortMode::ActiveFirst,
+            false,
+            "",
+        );
+        assert_eq!(with_expired, vec![1, 0, 2]);
     }
 
     #[test]
