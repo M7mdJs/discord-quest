@@ -694,61 +694,65 @@ impl eframe::App for QuestApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let load_btn = egui::Button::new(
-                                RichText::new("Load Quests").color(Color32::WHITE).strong(),
-                            )
-                            .fill(ACCENT)
-                            .rounding(Rounding::same(8.0))
-                            .min_size(Vec2::new(0.0, 32.0));
-                            if ui
-                                .add(load_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.trigger_load_quests(ctx);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("Auto-Detect").min_size(Vec2::new(0.0, 32.0)),
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let load_btn = egui::Button::new(
+                                    RichText::new("Load Quests").color(Color32::WHITE).strong(),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                if let Some(tok) = detect_discord_token() {
-                                    self.token = tok;
-                                    self.last_error = None;
-                                    self.push_log("Auto-detected Discord token.".to_string());
+                                .fill(ACCENT)
+                                .rounding(Rounding::same(8.0))
+                                .min_size(Vec2::new(0.0, 32.0));
+                                if ui
+                                    .add(load_btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     self.trigger_load_quests(ctx);
-                                } else {
-                                    let msg = "Could not auto-detect token from local Discord app."
-                                        .to_string();
-                                    self.push_log(msg.clone());
-                                    self.last_error = Some(msg);
                                 }
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(if self.show_token {
-                                        "Hide"
+                                if ui
+                                    .add(
+                                        egui::Button::new("Auto-Detect")
+                                            .min_size(Vec2::new(0.0, 32.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    if let Some(tok) = detect_discord_token() {
+                                        self.token = tok;
+                                        self.last_error = None;
+                                        self.push_log("Auto-detected Discord token.".to_string());
+                                        self.trigger_load_quests(ctx);
                                     } else {
-                                        "Show"
-                                    })
-                                    .min_size(Vec2::new(0.0, 32.0)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.show_token = !self.show_token;
-                            }
-                            let edit_w = ui.available_width().max(100.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.token)
-                                    .password(!self.show_token)
-                                    .desired_width(edit_w)
-                                    .margin(egui::Margin::symmetric(10.0, 7.0))
-                                    .hint_text("Discord token…"),
-                            );
+                                        let msg =
+                                            "Could not auto-detect token from local Discord app."
+                                                .to_string();
+                                        self.push_log(msg.clone());
+                                        self.last_error = Some(msg);
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(if self.show_token {
+                                            "Hide"
+                                        } else {
+                                            "Show"
+                                        })
+                                        .min_size(Vec2::new(0.0, 32.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.show_token = !self.show_token;
+                                }
+                                let edit_w = ui.available_width().max(100.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.token)
+                                        .password(!self.show_token)
+                                        .desired_width(edit_w)
+                                        .margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .hint_text("Discord token…"),
+                                );
+                            });
                         });
                     });
 
