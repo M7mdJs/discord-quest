@@ -185,7 +185,7 @@ impl QuestItem {
             QuestKind::Game
         } else if self.task == "STREAM_ON_DESKTOP" {
             QuestKind::Stream
-        } else if self.task == "PLAY_ACTIVITY" {
+        } else if self.task == "PLAY_ACTIVITY" || self.task == "ACHIEVEMENT_IN_ACTIVITY" {
             QuestKind::Activity
         } else {
             QuestKind::Other
@@ -202,6 +202,14 @@ impl QuestItem {
 
     pub fn is_runnable(&self) -> bool {
         self.status == QuestStatus::Accepted
+            && !matches!(
+                self.task.as_str(),
+                "ACHIEVEMENT_IN_ACTIVITY" | "STREAM_ON_DESKTOP"
+            )
+    }
+
+    pub fn is_activity_achievement(&self) -> bool {
+        self.task == "ACHIEVEMENT_IN_ACTIVITY"
     }
 
     pub fn can_claim(&self) -> bool {
@@ -366,10 +374,11 @@ pub fn build_client(token: &str, net: &NetworkConfig) -> Result<Client, String> 
 fn build_cdn_client(net: &NetworkConfig) -> Client {
     let mut builder = Client::builder().timeout(Duration::from_secs(10));
     let proxy_trimmed = net.proxy_url.trim();
-    if !proxy_trimmed.is_empty() {
-        if let Ok(proxy) = Proxy::all(proxy_trimmed) {
-            builder = builder.proxy(proxy);
-        }
+    let proxy = (!proxy_trimmed.is_empty())
+        .then(|| Proxy::all(proxy_trimmed).ok())
+        .flatten();
+    if let Some(p) = proxy {
+        builder = builder.proxy(p);
     }
     builder.build().unwrap_or_else(|_| Client::new())
 }
@@ -1247,6 +1256,17 @@ fn run_single_quest(
                     "STREAM_ON_DESKTOP requires streaming a window in VC with at least 1 other person."
                         .into(),
                 ),
+            );
+            false
+        }
+        "ACHIEVEMENT_IN_ACTIVITY" => {
+            send_event(
+                tx,
+                notify,
+                BgEvent::Log(format!(
+                    "{}: complete the achievement inside the Discord Activity (tracked by the activity server).",
+                    quest.name
+                )),
             );
             false
         }

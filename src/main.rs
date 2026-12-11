@@ -737,8 +737,19 @@ fn quest_card(
                                 .truncate(),
                             );
 
-                            let (before, name, after) =
-                                quest_blurb(kind, &game, q.needed, q.reward_label.as_deref());
+                            let (before, name, after) = if q.is_activity_achievement() {
+                                let win = match q.reward_label.as_deref() {
+                                    Some(r) => format!("win {r}"),
+                                    None => "claim the reward".to_string(),
+                                };
+                                (
+                                    "Complete ".to_string(),
+                                    game.clone(),
+                                    format!(" activity milestones in Discord and {win}."),
+                                )
+                            } else {
+                                quest_blurb(kind, &game, q.needed, q.reward_label.as_deref())
+                            };
                             let mut job = egui::text::LayoutJob::default();
                             job.wrap.max_width = ui.available_width();
                             let font = FontId::proportional(12.5);
@@ -758,16 +769,20 @@ fn quest_card(
                             ui.label(job);
 
                             if q.needed > 0 {
-                                let left = q.needed - q.done;
-                                let detail = if left > 0 {
-                                    format!(
-                                        "{} of {}  ·  {} left",
-                                        fmt_secs(q.done),
-                                        fmt_secs(q.needed),
-                                        fmt_secs(left)
-                                    )
+                                let detail = if q.is_activity_achievement() {
+                                    format!("{} of {} steps", q.done, q.needed)
                                 } else {
-                                    format!("{} of {}", fmt_secs(q.needed), fmt_secs(q.needed))
+                                    let left = q.needed - q.done;
+                                    if left > 0 {
+                                        format!(
+                                            "{} of {}  ·  {} left",
+                                            fmt_secs(q.done),
+                                            fmt_secs(q.needed),
+                                            fmt_secs(left)
+                                        )
+                                    } else {
+                                        format!("{} of {}", fmt_secs(q.needed), fmt_secs(q.needed))
+                                    }
                                 };
                                 ui.label(RichText::new(detail).small().color(TEXT_FAINT));
                             }
@@ -793,6 +808,13 @@ fn quest_card(
                                 action = Some(CardAction::Run);
                             }
                         }
+                    } else if q.status == QuestStatus::Accepted && !q.is_runnable() {
+                        let msg = if q.is_activity_achievement() {
+                            "Complete in Discord Activity"
+                        } else {
+                            "Stream in VC to complete"
+                        };
+                        card_button(ui, msg, None, false);
                     } else if q.status == QuestStatus::Available {
                         if card_button(ui, "Accept Quest", Some(ACCENT), true).clicked() {
                             action = Some(CardAction::Enroll);
@@ -851,6 +873,7 @@ impl eframe::App for QuestApp {
             .iter()
             .filter(|q| q.status == QuestStatus::Accepted)
             .count();
+        let runnable_count = self.quests.iter().filter(|q| q.is_runnable()).count();
         let vid_count = self.quests.iter().filter(|q| q.is_video()).count();
         let avail_count = self
             .quests
@@ -1020,12 +1043,12 @@ impl eframe::App for QuestApp {
                                         .detected_tokens
                                         .iter()
                                         .find(|d| d.token == self.token)
-                                        .map_or("Account", |d| d.label.as_str());
+                                        .map_or_else(|| "Account".to_string(), |d| d.label.clone());
+                                    let mut picked_account: Option<String> = None;
                                     egui::ComboBox::from_id_salt("account_combo")
                                         .selected_text(selected_label)
                                         .width(120.0)
                                         .show_ui(ui, |ui| {
-                                            let mut picked = None;
                                             for dt in &self.detected_tokens {
                                                 if ui
                                                     .selectable_label(
@@ -1034,14 +1057,14 @@ impl eframe::App for QuestApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    picked = Some(dt.token.clone());
+                                                    picked_account = Some(dt.token.clone());
                                                 }
                                             }
-                                            if let Some(tok) = picked {
-                                                self.token = tok;
-                                                self.trigger_load_quests(ctx);
-                                            }
                                         });
+                                    if let Some(tok) = picked_account {
+                                        self.token = tok;
+                                        self.trigger_load_quests(ctx);
+                                    }
                                 }
                                 if ui
                                     .add(
@@ -1088,7 +1111,10 @@ impl eframe::App for QuestApp {
                                 let loc_name = LOCALES
                                     .iter()
                                     .find(|(code, _)| *code == self.net.locale)
-                                    .map_or(self.net.locale.as_str(), |(_, name)| *name);
+                                    .map_or_else(
+                                        || self.net.locale.clone(),
+                                        |(_, name)| (*name).to_string(),
+                                    );
                                 egui::ComboBox::from_id_salt("locale_combo")
                                     .selected_text(loc_name)
                                     .width(135.0)
@@ -1239,9 +1265,9 @@ impl eframe::App for QuestApp {
                             {
                                 action_stop = true;
                             }
-                        } else if acc_count > 0 {
+                        } else if runnable_count > 0 {
                             let run_all = egui::Button::new(
-                                RichText::new(format!("Run All ({acc_count})"))
+                                RichText::new(format!("Run All ({runnable_count})"))
                                     .color(Color32::WHITE)
                                     .strong(),
                             )
