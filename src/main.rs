@@ -188,6 +188,7 @@ impl QuestApp {
                 BgEvent::QuestEnrolled { quest_id } => {
                     if let Some(q) = self.quests.iter_mut().find(|item| item.id == quest_id) {
                         q.status = QuestStatus::Accepted;
+                        q.enrolled_at = Some(chrono::Utc::now().to_rfc3339());
                         filter_dirty = true;
                     }
                 }

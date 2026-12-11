@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const API_BASE: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36";
@@ -173,6 +173,7 @@ pub struct QuestItem {
     pub game_title: Option<String>,
     pub publisher: Option<String>,
     pub expires_at: Option<String>,
+    pub enrolled_at: Option<String>,
     pub banner_url: Option<String>,
     pub raw_progress: Option<String>,
 }
@@ -628,6 +629,7 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
     let game_title = non_empty(&q["config"]["messages"]["game_title"]);
     let publisher = non_empty(&q["config"]["messages"]["game_publisher"]);
     let expires_at = non_empty(&q["config"]["expires_at"]);
+    let enrolled_at = non_empty(&q["user_status"]["enrolled_at"]);
     let raw_progress = q["user_status"]["progress"].as_object().map(|_| {
         let mut raw = q["user_status"]["progress"].to_string();
         raw.truncate(400);
@@ -649,6 +651,7 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         game_title,
         publisher,
         expires_at,
+        enrolled_at,
         banner_url,
         raw_progress,
     })
@@ -1010,31 +1013,99 @@ fn run_single_quest(
 
     match quest.task.as_str() {
         "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
-            let wait_secs = 4_u64;
-            let speed = 4_i64 * clamped_speed;
+            let (step_target, wait_secs) = match clamped_speed {
+                1 => (1_i64, 1_u64),
+                2 => (4_i64, 2_u64),
+                3 => (6_i64, 2_u64),
+                4 => (7_i64, 1_u64),
+                _ => (10_i64, 1_u64),
+            };
+            let enrolled_dt = quest
+                .enrolled_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let runner_start = Instant::now();
             let mut completed = false;
+            let mut retries_400 = 0_u8;
+
             loop {
+                let elapsed_since_enroll = match enrolled_dt {
+                    Some(dt) => (Utc::now() - dt).num_seconds().max(0),
+                    None => i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX),
+                };
+                let max_allowed = elapsed_since_enroll + 10;
+
+                if done >= needed {
+                    break;
+                }
+
+                // Wait if we are already at or past Discord's +10s future-drift cap.
+                if done + 1 > max_allowed {
+                    if sleep_interruptible(2, stop_flag) {
+                        send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
+                        return false;
+                    }
+                    continue;
+                }
+
                 if sleep_interruptible(wait_secs, stop_flag) {
                     send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
                     return false;
                 }
-                let ts = done + speed;
+
+                let elapsed_after = match enrolled_dt {
+                    Some(dt) => (Utc::now() - dt).num_seconds().max(0),
+                    None => i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX),
+                };
+                let cap = elapsed_after + 10;
+                let step = if retries_400 > 0 {
+                    2_i64
+                } else {
+                    step_target.min((cap - done).max(1))
+                };
+                let ts = (done + step).min(needed);
                 let send_ts = (ts as f64 + subsec_jitter()).min(needed as f64);
+
                 match client
                     .post(format!("{API_BASE}/quests/{}/video-progress", quest.id))
                     .json(&json!({ "timestamp": send_ts }))
                     .send()
                 {
                     Ok(r) if r.status().is_success() => {
+                        retries_400 = 0;
                         if let Ok(v) = r.json::<Value>() {
                             completed = v["completed_at"].as_str().is_some();
                         }
                     }
-                    Ok(r) => {
+                    Ok(r) if r.status().as_u16() == 400 && retries_400 < 3 => {
+                        retries_400 += 1;
+                        let detail = r.text().unwrap_or_default();
                         send_event(
                             tx,
                             notify,
-                            BgEvent::Error(format!("Video progress HTTP {}", r.status())),
+                            BgEvent::Log(format!(
+                                "{}: rate-limited by Discord ({detail}), slowing down...",
+                                quest.name
+                            )),
+                        );
+                        if sleep_interruptible(4, stop_flag) {
+                            send_event(
+                                tx,
+                                notify,
+                                BgEvent::Log(format!("Stopped {}.", quest.name)),
+                            );
+                            return false;
+                        }
+                        continue;
+                    }
+                    Ok(r) => {
+                        let status = r.status();
+                        let detail = r.text().unwrap_or_default();
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Error(format!("Video progress HTTP {status}: {detail}")),
                         );
                         return false;
                     }
@@ -1048,7 +1119,7 @@ fn run_single_quest(
                     }
                 }
 
-                done = ts.min(needed);
+                done = ts;
                 let is_done = done >= needed;
                 send_event(
                     tx,
@@ -1087,6 +1158,7 @@ fn run_single_quest(
                     return true;
                 }
             }
+            true
         }
         "PLAY_ON_DESKTOP" => {
             let app_id = quest.app_id.clone().unwrap_or_default();
@@ -1467,6 +1539,7 @@ mod tests {
                 game_title: None,
                 publisher: None,
                 expires_at: None,
+                enrolled_at: None,
                 banner_url: None,
                 raw_progress: None,
             },
@@ -1485,6 +1558,7 @@ mod tests {
                 game_title: None,
                 publisher: None,
                 expires_at: None,
+                enrolled_at: None,
                 banner_url: None,
                 raw_progress: None,
             },
@@ -1503,6 +1577,7 @@ mod tests {
                 game_title: None,
                 publisher: None,
                 expires_at: None,
+                enrolled_at: None,
                 banner_url: None,
                 raw_progress: None,
             },
