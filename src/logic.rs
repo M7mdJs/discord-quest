@@ -796,6 +796,19 @@ fn subsec_jitter() -> f64 {
     f64::from(nanos % 1000) / 1000.0
 }
 
+fn fetch_server_progress(client: &Client, quest_id: &str) -> Option<i64> {
+    let resp = client.get(format!("{API_BASE}/quests/@me")).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().ok()?;
+    let items = parse_and_merge_quests(
+        body["quests"].as_array().cloned().unwrap_or_default(),
+        Vec::new(),
+    );
+    items.into_iter().find(|q| q.id == quest_id).map(|q| q.done)
+}
+
 pub fn spawn_run_quest(
     token: String,
     quest: QuestItem,
@@ -815,7 +828,31 @@ pub fn spawn_run_quest(
             }
         };
 
-        let mut done = quest.done;
+        let mut done = match fetch_server_progress(&client, &quest.id) {
+            Some(server_done) => {
+                if server_done != quest.done {
+                    send_event(
+                        &tx,
+                        notify.as_ref(),
+                        BgEvent::Log(format!(
+                            "{}: synced progress from Discord ({} -> {server_done}s).",
+                            quest.name, quest.done
+                        )),
+                    );
+                }
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::ProgressUpdated {
+                        quest_id: quest.id.clone(),
+                        done: server_done,
+                        completed: false,
+                    },
+                );
+                server_done
+            }
+            None => quest.done,
+        };
         let needed = quest.needed;
         let clamped_speed = i64::from(video_speed.clamp(1, 5));
         send_event(
