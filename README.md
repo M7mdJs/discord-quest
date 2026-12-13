@@ -24,3 +24,8 @@ Pre-built Windows binaries (`discord-quest.exe`) are generated automatically via
 ```powershell
 cargo build --release
 ```
+
+## ⚠️ Disclaimer
+This project is not affiliated with, endorsed, or sponsored by Discord. Automating interactions, using unofficial clients, or extracting and using session tokens directly violates Discord's Terms of Service.
+
+**Use at your own risk**. By using this tool, you acknowledge that you are doing so entirely at your own risk. The developers and contributors of this project are not responsible for any account warnings, suspensions, permanent bans, or loss of data that may occur as a result of using Discord Quest Manager. If you are concerned about the safety of your main account, it is highly recommended to use a secondary/alt account.
