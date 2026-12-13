@@ -1,16 +1,17 @@
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::Proxy;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -157,6 +158,39 @@ impl SortMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabCounts {
+    pub all: usize,
+    pub accepted: usize,
+    pub video: usize,
+    pub available: usize,
+    pub completed: usize,
+    pub runnable: usize,
+}
+
+pub fn compute_tab_counts(quests: &[QuestItem], hide_expired: bool) -> TabCounts {
+    let mut counts = TabCounts::default();
+    for q in quests {
+        if hide_expired && q.status == QuestStatus::Expired {
+            continue;
+        }
+        counts.all += 1;
+        if q.is_video() {
+            counts.video += 1;
+        }
+        if q.is_runnable() {
+            counts.runnable += 1;
+        }
+        match q.status {
+            QuestStatus::Accepted => counts.accepted += 1,
+            QuestStatus::Available => counts.available += 1,
+            QuestStatus::Completed => counts.completed += 1,
+            QuestStatus::Expired => {}
+        }
+    }
+    counts
+}
+
 #[derive(Clone)]
 pub struct QuestItem {
     pub id: String,
@@ -182,7 +216,10 @@ impl QuestItem {
     pub fn kind(&self) -> QuestKind {
         if self.task.starts_with("WATCH_VIDEO") {
             QuestKind::Video
-        } else if self.task == "PLAY_ON_DESKTOP" {
+        } else if matches!(
+            self.task.as_str(),
+            "PLAY_ON_DESKTOP" | "PLAY_ON_DESKTOP_V2" | "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION"
+        ) {
             QuestKind::Game
         } else if self.task == "STREAM_ON_DESKTOP" {
             QuestKind::Stream
@@ -203,10 +240,19 @@ impl QuestItem {
 
     pub fn is_runnable(&self) -> bool {
         self.status == QuestStatus::Accepted
-            && !matches!(
+            && matches!(
                 self.task.as_str(),
-                "ACHIEVEMENT_IN_ACTIVITY" | "STREAM_ON_DESKTOP"
+                "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" | "PLAY_ON_DESKTOP" | "PLAY_ACTIVITY"
             )
+    }
+
+    pub fn non_runnable_hint(&self) -> &'static str {
+        match self.task.as_str() {
+            "ACHIEVEMENT_IN_ACTIVITY" => "Complete in Discord Activity",
+            "STREAM_ON_DESKTOP" => "Stream in VC to complete",
+            "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION" => "Complete on Console",
+            _ => "Complete in Discord",
+        }
     }
 
     pub fn is_activity_achievement(&self) -> bool {
@@ -298,12 +344,24 @@ pub struct DecodedImage {
 pub enum BgEvent {
     Log(String),
     Error(String),
-    QuestsLoaded(Vec<QuestItem>),
-    ImageLoaded(DecodedImage),
+    QuestsLoaded {
+        load_id: u64,
+        items: Vec<QuestItem>,
+    },
+    LoadFailed {
+        load_id: u64,
+        error: String,
+    },
+    ImageLoaded {
+        load_id: u64,
+        image: DecodedImage,
+    },
     QuestStarted {
+        run_id: u64,
         quest_id: String,
     },
     ProgressUpdated {
+        run_id: u64,
         quest_id: String,
         done: i64,
         completed: bool,
@@ -311,10 +369,20 @@ pub enum BgEvent {
     QuestEnrolled {
         quest_id: String,
     },
+    EnrollFailed {
+        quest_id: String,
+        error: String,
+    },
     RewardClaimed {
         quest_id: String,
     },
-    QuestFinished,
+    ClaimFailed {
+        quest_id: String,
+        error: String,
+    },
+    QuestFinished {
+        run_id: u64,
+    },
 }
 
 fn super_properties_header(locale: &str) -> String {
@@ -386,7 +454,9 @@ fn build_cdn_client(net: &NetworkConfig) -> Client {
 
 #[cfg(windows)]
 fn dpapi_decrypt_b64(encrypted_b64: &str) -> Option<Vec<u8>> {
+    use std::io::Write;
     use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let script = "Add-Type -AssemblyName System.Security; \
@@ -421,6 +491,40 @@ fn dpapi_decrypt_b64(encrypted_b64: &str) -> Option<Vec<u8>> {
 #[cfg(not(windows))]
 fn dpapi_decrypt_b64(_encrypted_b64: &str) -> Option<Vec<u8>> {
     None
+}
+
+fn token_user_suffix(token: &str) -> Option<String> {
+    let first = token.split('.').next()?.trim();
+    let decoded = URL_SAFE_NO_PAD
+        .decode(first.trim_end_matches('='))
+        .or_else(|_| B64.decode(first))
+        .ok()?;
+    let uid = String::from_utf8(decoded).ok()?;
+    if !uid.chars().all(|c| c.is_ascii_digit()) || uid.len() < 5 {
+        return None;
+    }
+    let tail_start = uid.len().saturating_sub(4);
+    Some(uid[tail_start..].to_string())
+}
+
+pub fn disambiguate_detected_tokens(mut tokens: Vec<DetectedToken>) -> Vec<DetectedToken> {
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for item in &mut tokens {
+        if let Some(suffix) = token_user_suffix(&item.token) {
+            item.label = format!("{} (..{suffix})", item.label);
+        }
+        *label_counts.entry(item.label.clone()).or_insert(0) += 1;
+    }
+
+    let mut seen_index: HashMap<String, usize> = HashMap::new();
+    for item in &mut tokens {
+        if label_counts.get(&item.label).copied().unwrap_or(0) > 1 {
+            let idx = seen_index.entry(item.label.clone()).or_insert(0);
+            *idx += 1;
+            item.label = format!("{} #{idx}", item.label);
+        }
+    }
+    tokens
 }
 
 pub fn detect_all_discord_tokens() -> Vec<DetectedToken> {
@@ -488,10 +592,13 @@ pub fn detect_all_discord_tokens() -> Vec<DetectedToken> {
                                 let nonce = Nonce::from_slice(&raw[3..15]);
                                 if let Ok(decrypted) = cipher.decrypt(nonce, &raw[15..]) {
                                     if let Ok(tok) = String::from_utf8(decrypted) {
-                                        if tok.contains('.') && seen_tokens.insert(tok.clone()) {
+                                        let trimmed = tok.trim().to_string();
+                                        if trimmed.split('.').count() == 3
+                                            && seen_tokens.insert(trimmed.clone())
+                                        {
                                             found.push(DetectedToken {
                                                 label: label.to_string(),
-                                                token: tok,
+                                                token: trimmed,
                                             });
                                         }
                                     }
@@ -503,7 +610,7 @@ pub fn detect_all_discord_tokens() -> Vec<DetectedToken> {
             }
         }
     }
-    found
+    disambiguate_detected_tokens(found)
 }
 
 pub fn is_expired(quest: &Value) -> bool {
@@ -556,6 +663,25 @@ fn pick_asset(id: &str, assets: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.floor() as i64)
+    })
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => {
+            let mut out = s[..byte_idx].to_string();
+            out.push_str("...");
+            out
+        }
+        None => s.to_string(),
+    }
+}
+
 fn parse_single_quest(q: &Value) -> Option<QuestItem> {
     let id = q["id"].as_str()?.to_string();
     let name = q["config"]["messages"]["quest_name"]
@@ -592,24 +718,30 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
             for &t in SUPPORTED_TASKS {
                 if let Some(td) = tasks.get(t) {
                     task_name = t.to_string();
-                    needed = td["target"].as_i64().unwrap_or(0);
-                    done = q["user_status"]["progress"][t]["value"]
-                        .as_i64()
+                    needed = json_i64(&td["target"]).unwrap_or(0);
+                    done = json_i64(&q["user_status"]["progress"][t]["value"])
+                        .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
                         .unwrap_or(0);
                     app_id = q["config"]["application"]["id"]
                         .as_str()
                         .or_else(|| td["applications"][0]["id"].as_str())
-                        .map(|s| s.to_string());
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
                     break;
                 }
             }
             if task_name == "UNKNOWN" {
                 if let Some((k, td)) = tasks.iter().next() {
                     task_name = k.clone();
-                    needed = td["target"].as_i64().unwrap_or(0);
-                    done = q["user_status"]["progress"][k]["value"]
-                        .as_i64()
+                    needed = json_i64(&td["target"]).unwrap_or(0);
+                    done = json_i64(&q["user_status"]["progress"][k]["value"])
+                        .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
                         .unwrap_or(0);
+                    app_id = q["config"]["application"]["id"]
+                        .as_str()
+                        .or_else(|| td["applications"][0]["id"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
                 }
             }
         }
@@ -617,7 +749,7 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
 
     let reward_label = q["config"]["rewards_config"]["rewards"][0]["messages"]["name"]
         .as_str()
-        .map(|s| s.to_string());
+        .map(str::to_string);
     let image_url = pick_quest_image(&id, &q["config"]["assets"]);
     let banner_url = pick_banner_image(&id, &q["config"]["assets"]);
     let non_empty = |v: &Value| {
@@ -630,11 +762,9 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
     let publisher = non_empty(&q["config"]["messages"]["game_publisher"]);
     let expires_at = non_empty(&q["config"]["expires_at"]);
     let enrolled_at = non_empty(&q["user_status"]["enrolled_at"]);
-    let raw_progress = q["user_status"]["progress"].as_object().map(|_| {
-        let mut raw = q["user_status"]["progress"].to_string();
-        raw.truncate(400);
-        raw
-    });
+    let raw_progress = q["user_status"]["progress"]
+        .as_object()
+        .map(|_| truncate_chars(&q["user_status"]["progress"].to_string(), 400));
 
     Some(QuestItem {
         id,
@@ -704,14 +834,27 @@ fn fetch_decisions(client: &Client) -> Vec<Value> {
     collected
 }
 
+pub struct LoadQuestsJob {
+    pub load_id: u64,
+    pub token: String,
+    pub net: NetworkConfig,
+    pub prev_ids: HashSet<String>,
+    pub cached_textures: HashSet<String>,
+}
+
 pub fn spawn_load_quests(
-    token: String,
-    net: NetworkConfig,
-    prev_ids: HashSet<String>,
+    job: LoadQuestsJob,
     tx: Sender<BgEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
     thread::spawn(move || {
+        let LoadQuestsJob {
+            load_id,
+            token,
+            net,
+            prev_ids,
+            cached_textures,
+        } = job;
         send_event(
             &tx,
             notify.as_ref(),
@@ -720,7 +863,11 @@ pub fn spawn_load_quests(
         let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
-                send_event(&tx, notify.as_ref(), BgEvent::Error(e));
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::LoadFailed { load_id, error: e },
+                );
                 return;
             }
         };
@@ -731,7 +878,10 @@ pub fn spawn_load_quests(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Failed to reach Discord API: {e}")),
+                    BgEvent::LoadFailed {
+                        load_id,
+                        error: format!("Failed to reach Discord API: {e}"),
+                    },
                 );
                 return;
             }
@@ -743,7 +893,10 @@ pub fn spawn_load_quests(
             send_event(
                 &tx,
                 notify.as_ref(),
-                BgEvent::Error(format!("Discord returned HTTP {status}: {detail}")),
+                BgEvent::LoadFailed {
+                    load_id,
+                    error: format!("Discord returned HTTP {status}: {detail}"),
+                },
             );
             return;
         }
@@ -754,7 +907,10 @@ pub fn spawn_load_quests(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Invalid quest payload: {e}")),
+                    BgEvent::LoadFailed {
+                        load_id,
+                        error: format!("Invalid quest payload: {e}"),
+                    },
                 );
                 return;
             }
@@ -776,6 +932,7 @@ pub fn spawn_load_quests(
         let count = parsed.len();
         let mut img_jobs: Vec<(String, String, u32, u32)> = parsed
             .iter()
+            .filter(|q| !cached_textures.contains(&q.id))
             .filter_map(|q| {
                 q.image_url
                     .as_ref()
@@ -783,18 +940,31 @@ pub fn spawn_load_quests(
             })
             .collect();
         img_jobs.extend(parsed.iter().filter_map(|q| {
-            q.banner_url
-                .as_ref()
-                .map(|u| (format!("{}#banner", q.id), u.clone(), 720, 270))
+            let key = format!("{}#banner", q.id);
+            if cached_textures.contains(&key) {
+                return None;
+            }
+            q.banner_url.as_ref().map(|u| (key, u.clone(), 720, 270))
         }));
 
-        send_event(&tx, notify.as_ref(), BgEvent::QuestsLoaded(parsed));
+        send_event(
+            &tx,
+            notify.as_ref(),
+            BgEvent::QuestsLoaded {
+                load_id,
+                items: parsed,
+            },
+        );
         let summary = if new_count > 0 {
             format!("Loaded {count} quests ({new_count} new from region/refresh).")
         } else {
             format!("Loaded {count} quests.")
         };
         send_event(&tx, notify.as_ref(), BgEvent::Log(summary));
+
+        if img_jobs.is_empty() {
+            return;
+        }
 
         let cdn_client = build_cdn_client(&net);
         for (qid, url, max_w, max_h) in img_jobs {
@@ -810,7 +980,14 @@ pub fn spawn_load_quests(
                                 height: rgba.height() as usize,
                                 rgba: rgba.into_raw(),
                             };
-                            send_event(&tx, notify.as_ref(), BgEvent::ImageLoaded(decoded));
+                            send_event(
+                                &tx,
+                                notify.as_ref(),
+                                BgEvent::ImageLoaded {
+                                    load_id,
+                                    image: decoded,
+                                },
+                            );
                         }
                     }
                 }
@@ -846,7 +1023,11 @@ pub fn spawn_enroll_quest(
         let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
-                send_event(&tx, notify.as_ref(), BgEvent::Error(e));
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::EnrollFailed { quest_id, error: e },
+                );
                 return;
             }
         };
@@ -871,14 +1052,20 @@ pub fn spawn_enroll_quest(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format_api_error("Enroll", &quest_name, status, &detail)),
+                    BgEvent::EnrollFailed {
+                        quest_id,
+                        error: format_api_error("Enroll", &quest_name, status, &detail),
+                    },
                 );
             }
             Err(e) => {
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Enroll request error: {e}")),
+                    BgEvent::EnrollFailed {
+                        quest_id,
+                        error: format!("Enroll request error: {e}"),
+                    },
                 );
             }
         }
@@ -897,7 +1084,11 @@ pub fn spawn_claim_reward(
         let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
-                send_event(&tx, notify.as_ref(), BgEvent::Error(e));
+                send_event(
+                    &tx,
+                    notify.as_ref(),
+                    BgEvent::ClaimFailed { quest_id, error: e },
+                );
                 return;
             }
         };
@@ -922,14 +1113,20 @@ pub fn spawn_claim_reward(
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format_api_error("Claim", &quest_name, status, &detail)),
+                    BgEvent::ClaimFailed {
+                        quest_id,
+                        error: format_api_error("Claim", &quest_name, status, &detail),
+                    },
                 );
             }
             Err(e) => {
                 send_event(
                     &tx,
                     notify.as_ref(),
-                    BgEvent::Error(format!("Claim request error: {e}")),
+                    BgEvent::ClaimFailed {
+                        quest_id,
+                        error: format!("Claim request error: {e}"),
+                    },
                 );
             }
         }
@@ -967,7 +1164,93 @@ fn fetch_server_progress(client: &Client, quest_id: &str) -> Option<i64> {
     items.into_iter().find(|q| q.id == quest_id).map(|q| q.done)
 }
 
+pub fn compute_video_step(
+    done: i64,
+    needed: i64,
+    elapsed_since_enroll: i64,
+    clock_skew_penalty: i64,
+    step_target: i64,
+    throttled: bool,
+) -> Option<i64> {
+    if done >= needed {
+        return Some(0);
+    }
+    let cap = (elapsed_since_enroll + 8 - clock_skew_penalty).max(0);
+    let room = cap - done;
+    if room <= 0 {
+        return None;
+    }
+    let max_step = if throttled { 2 } else { step_target };
+    Some(room.min(max_step).max(1))
+}
+
+fn parse_retry_after_secs(detail: &str) -> u64 {
+    serde_json::from_str::<Value>(detail)
+        .ok()
+        .and_then(|v| v["retry_after"].as_f64())
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| (f.ceil() as u64).clamp(1, 30))
+        .unwrap_or(5)
+}
+
+fn resolve_activity_channel_id(client: &Client) -> Option<String> {
+    if let Ok(resp) = client.get(format!("{API_BASE}/users/@me/channels")).send() {
+        if resp.status().is_success() {
+            if let Ok(arr) = resp.json::<Value>() {
+                if let Some(id) = arr
+                    .as_array()
+                    .and_then(|list| list.iter().find_map(|c| c["id"].as_str()))
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+
+    let guilds_resp = client
+        .get(format!("{API_BASE}/users/@me/guilds"))
+        .send()
+        .ok()?;
+    if !guilds_resp.status().is_success() {
+        return None;
+    }
+    let guilds: Value = guilds_resp.json().ok()?;
+    for g in guilds.as_array()?.iter().take(5) {
+        let Some(gid) = g["id"].as_str() else {
+            continue;
+        };
+        let Ok(ch_resp) = client
+            .get(format!("{API_BASE}/guilds/{gid}/channels"))
+            .send()
+        else {
+            continue;
+        };
+        if !ch_resp.status().is_success() {
+            continue;
+        }
+        let Ok(ch_list) = ch_resp.json::<Value>() else {
+            continue;
+        };
+        let Some(channels) = ch_list.as_array() else {
+            continue;
+        };
+        if let Some(voice_id) = channels
+            .iter()
+            .find(|c| c["type"].as_u64() == Some(2))
+            .and_then(|c| c["id"].as_str())
+        {
+            return Some(voice_id.to_string());
+        }
+        if let Some(any_id) = channels.iter().find_map(|c| c["id"].as_str()) {
+            return Some(any_id.to_string());
+        }
+    }
+    None
+}
+
 fn run_single_quest(
+    run_id: u64,
     client: &Client,
     quest: &QuestItem,
     video_speed: u32,
@@ -979,6 +1262,7 @@ fn run_single_quest(
         tx,
         notify,
         BgEvent::QuestStarted {
+            run_id,
             quest_id: quest.id.clone(),
         },
     );
@@ -999,6 +1283,7 @@ fn run_single_quest(
                 tx,
                 notify,
                 BgEvent::ProgressUpdated {
+                    run_id,
                     quest_id: quest.id.clone(),
                     done: server_done,
                     completed: server_done >= quest.needed && quest.needed > 0,
@@ -1010,7 +1295,18 @@ fn run_single_quest(
     };
 
     let needed = quest.needed;
-    if needed > 0 && done >= needed {
+    if needed <= 0 {
+        send_event(
+            tx,
+            notify,
+            BgEvent::Error(format!(
+                "{}: invalid quest target duration ({needed}).",
+                quest.name
+            )),
+        );
+        return false;
+    }
+    if done >= needed {
         send_event(
             tx,
             notify,
@@ -1030,10 +1326,10 @@ fn run_single_quest(
         "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => {
             let (step_target, wait_secs) = match clamped_speed {
                 1 => (1_i64, 1_u64),
-                2 => (4_i64, 2_u64),
-                3 => (6_i64, 2_u64),
-                4 => (7_i64, 1_u64),
-                _ => (10_i64, 1_u64),
+                2 => (3_i64, 1_u64),
+                3 => (5_i64, 1_u64),
+                4 => (6_i64, 1_u64),
+                _ => (7_i64, 1_u64),
             };
             let enrolled_dt = quest
                 .enrolled_at
@@ -1041,22 +1337,33 @@ fn run_single_quest(
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
             let runner_start = Instant::now();
+            let base_done = done;
             let mut completed = false;
             let mut retries_400 = 0_u8;
+            let mut clock_skew_penalty = 0_i64;
 
             loop {
-                let elapsed_since_enroll = match enrolled_dt {
-                    Some(dt) => (Utc::now() - dt).num_seconds().max(0),
-                    None => i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX),
-                };
-                let max_allowed = elapsed_since_enroll + 10;
-
                 if done >= needed {
                     break;
                 }
 
-                // Wait if we are already at or past Discord's +10s future-drift cap.
-                if done + 1 > max_allowed {
+                let elapsed_before = match enrolled_dt {
+                    Some(dt) => (Utc::now() - dt).num_seconds().max(0),
+                    None => {
+                        base_done
+                            + i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX)
+                    }
+                };
+                if compute_video_step(
+                    done,
+                    needed,
+                    elapsed_before,
+                    clock_skew_penalty,
+                    step_target,
+                    retries_400 > 0,
+                )
+                .is_none()
+                {
                     if sleep_interruptible(2, stop_flag) {
                         send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
                         return false;
@@ -1071,13 +1378,20 @@ fn run_single_quest(
 
                 let elapsed_after = match enrolled_dt {
                     Some(dt) => (Utc::now() - dt).num_seconds().max(0),
-                    None => i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX),
+                    None => {
+                        base_done
+                            + i64::try_from(runner_start.elapsed().as_secs()).unwrap_or(i64::MAX)
+                    }
                 };
-                let cap = elapsed_after + 10;
-                let step = if retries_400 > 0 {
-                    2_i64
-                } else {
-                    step_target.min((cap - done).max(1))
+                let Some(step) = compute_video_step(
+                    done,
+                    needed,
+                    elapsed_after,
+                    clock_skew_penalty,
+                    step_target,
+                    retries_400 > 0,
+                ) else {
+                    continue;
                 };
                 let ts = (done + step).min(needed);
                 let send_ts = (ts as f64 + subsec_jitter()).min(needed as f64);
@@ -1093,18 +1407,43 @@ fn run_single_quest(
                             completed = v["completed_at"].as_str().is_some();
                         }
                     }
-                    Ok(r) if r.status().as_u16() == 400 && retries_400 < 3 => {
-                        retries_400 += 1;
+                    Ok(r) if r.status().as_u16() == 429 => {
                         let detail = r.text().unwrap_or_default();
+                        let wait = parse_retry_after_secs(&detail);
                         send_event(
                             tx,
                             notify,
                             BgEvent::Log(format!(
-                                "{}: rate-limited by Discord ({detail}), slowing down...",
+                                "{}: rate-limited (429), waiting {wait}s...",
                                 quest.name
                             )),
                         );
-                        if sleep_interruptible(4, stop_flag) {
+                        if sleep_interruptible(wait, stop_flag) {
+                            send_event(
+                                tx,
+                                notify,
+                                BgEvent::Log(format!("Stopped {}.", quest.name)),
+                            );
+                            return false;
+                        }
+                        continue;
+                    }
+                    Ok(r) if r.status().as_u16() == 400 && retries_400 < 6 => {
+                        retries_400 += 1;
+                        clock_skew_penalty += 5;
+                        let detail = r.text().unwrap_or_default();
+                        if let Some(server_done) = fetch_server_progress(client, &quest.id) {
+                            done = server_done;
+                        }
+                        send_event(
+                            tx,
+                            notify,
+                            BgEvent::Log(format!(
+                                "{}: Discord rejected timestamp ({detail}), syncing clock & retrying...",
+                                quest.name
+                            )),
+                        );
+                        if sleep_interruptible(3, stop_flag) {
                             send_event(
                                 tx,
                                 notify,
@@ -1140,6 +1479,7 @@ fn run_single_quest(
                     tx,
                     notify,
                     BgEvent::ProgressUpdated {
+                        run_id,
                         quest_id: quest.id.clone(),
                         done,
                         completed: is_done,
@@ -1176,7 +1516,22 @@ fn run_single_quest(
             true
         }
         "PLAY_ON_DESKTOP" => {
-            let app_id = quest.app_id.clone().unwrap_or_default();
+            let Some(app_id) = quest
+                .app_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Error(format!(
+                        "{}: missing application_id for PLAY_ON_DESKTOP quest.",
+                        quest.name
+                    )),
+                );
+                return false;
+            };
             loop {
                 if stop_flag.load(Ordering::Relaxed) {
                     send_event(tx, notify, BgEvent::Log(format!("Stopped {}.", quest.name)));
@@ -1189,16 +1544,33 @@ fn run_single_quest(
                 {
                     Ok(r) if r.status().is_success() => {
                         if let Ok(v) = r.json::<Value>() {
-                            if let Some(val) = v["progress"]["PLAY_ON_DESKTOP"]["value"].as_i64() {
+                            if let Some(val) = json_i64(&v["progress"]["PLAY_ON_DESKTOP"]["value"])
+                                .or_else(|| json_i64(&v["stream_progress_seconds"]))
+                            {
                                 done = val;
                             }
                         }
                     }
+                    Ok(r) if r.status().as_u16() == 429 => {
+                        let detail = r.text().unwrap_or_default();
+                        let wait = parse_retry_after_secs(&detail);
+                        if sleep_interruptible(wait, stop_flag) {
+                            send_event(
+                                tx,
+                                notify,
+                                BgEvent::Log(format!("Stopped {}.", quest.name)),
+                            );
+                            return false;
+                        }
+                        continue;
+                    }
                     Ok(r) => {
+                        let status = r.status();
+                        let detail = r.text().unwrap_or_default();
                         send_event(
                             tx,
                             notify,
-                            BgEvent::Error(format!("Heartbeat HTTP {}", r.status())),
+                            BgEvent::Error(format!("Heartbeat HTTP {status}: {detail}")),
                         );
                         return false;
                     }
@@ -1213,6 +1585,7 @@ fn run_single_quest(
                     tx,
                     notify,
                     BgEvent::ProgressUpdated {
+                        run_id,
                         quest_id: quest.id.clone(),
                         done,
                         completed: is_done,
@@ -1251,12 +1624,17 @@ fn run_single_quest(
             }
         }
         "PLAY_ACTIVITY" => {
-            let channels: Value = client
-                .get(format!("{API_BASE}/users/@me/channels"))
-                .send()
-                .and_then(|r| r.json())
-                .unwrap_or(Value::Null);
-            let ch_id = channels[0]["id"].as_str().unwrap_or("0");
+            let Some(ch_id) = resolve_activity_channel_id(client) else {
+                send_event(
+                    tx,
+                    notify,
+                    BgEvent::Error(format!(
+                        "{}: could not find any DM or server channel for PLAY_ACTIVITY stream key.",
+                        quest.name
+                    )),
+                );
+                return false;
+            };
             let stream_key = format!("call:{ch_id}:1");
             loop {
                 if stop_flag.load(Ordering::Relaxed) {
@@ -1270,16 +1648,33 @@ fn run_single_quest(
                 {
                     Ok(r) if r.status().is_success() => {
                         if let Ok(v) = r.json::<Value>() {
-                            if let Some(val) = v["progress"]["PLAY_ACTIVITY"]["value"].as_i64() {
+                            if let Some(val) = json_i64(&v["progress"]["PLAY_ACTIVITY"]["value"])
+                                .or_else(|| json_i64(&v["stream_progress_seconds"]))
+                            {
                                 done = val;
                             }
                         }
                     }
+                    Ok(r) if r.status().as_u16() == 429 => {
+                        let detail = r.text().unwrap_or_default();
+                        let wait = parse_retry_after_secs(&detail);
+                        if sleep_interruptible(wait, stop_flag) {
+                            send_event(
+                                tx,
+                                notify,
+                                BgEvent::Log(format!("Stopped {}.", quest.name)),
+                            );
+                            return false;
+                        }
+                        continue;
+                    }
                     Ok(r) => {
+                        let status = r.status();
+                        let detail = r.text().unwrap_or_default();
                         send_event(
                             tx,
                             notify,
-                            BgEvent::Error(format!("Activity heartbeat HTTP {}", r.status())),
+                            BgEvent::Error(format!("Activity heartbeat HTTP {status}: {detail}")),
                         );
                         return false;
                     }
@@ -1298,6 +1693,7 @@ fn run_single_quest(
                     tx,
                     notify,
                     BgEvent::ProgressUpdated {
+                        run_id,
                         quest_id: quest.id.clone(),
                         done,
                         completed: is_done,
@@ -1368,22 +1764,30 @@ fn run_single_quest(
     }
 }
 
-pub fn spawn_run_queue(
-    token: String,
-    net: NetworkConfig,
-    quests: Vec<QuestItem>,
-    video_speed: u32,
-    stop_flag: Arc<AtomicBool>,
-    tx: Sender<BgEvent>,
-    notify: Arc<dyn Fn() + Send + Sync>,
-) {
-    stop_flag.store(false, Ordering::Relaxed);
+pub struct RunQueueJob {
+    pub run_id: u64,
+    pub token: String,
+    pub net: NetworkConfig,
+    pub quests: Vec<QuestItem>,
+    pub video_speed: u32,
+    pub stop_flag: Arc<AtomicBool>,
+}
+
+pub fn spawn_run_queue(job: RunQueueJob, tx: Sender<BgEvent>, notify: Arc<dyn Fn() + Send + Sync>) {
     thread::spawn(move || {
+        let RunQueueJob {
+            run_id,
+            token,
+            net,
+            quests,
+            video_speed,
+            stop_flag,
+        } = job;
         let client = match build_client(&token, &net) {
             Ok(c) => c,
             Err(e) => {
                 send_event(&tx, notify.as_ref(), BgEvent::Error(e));
-                send_event(&tx, notify.as_ref(), BgEvent::QuestFinished);
+                send_event(&tx, notify.as_ref(), BgEvent::QuestFinished { run_id });
                 return;
             }
         };
@@ -1402,6 +1806,7 @@ pub fn spawn_run_queue(
                 break;
             }
             let ok = run_single_quest(
+                run_id,
                 &client,
                 quest,
                 video_speed,
@@ -1414,7 +1819,7 @@ pub fn spawn_run_queue(
             }
         }
 
-        send_event(&tx, notify.as_ref(), BgEvent::QuestFinished);
+        send_event(&tx, notify.as_ref(), BgEvent::QuestFinished { run_id });
     });
 }
 
@@ -1447,7 +1852,7 @@ mod tests {
                 "enrolled_at": "2026-12-01T00:00:00+00:00",
                 "completed_at": null,
                 "claimed_at": null,
-                "progress": { "WATCH_VIDEO": { "value": 15 } }
+                "progress": { "WATCH_VIDEO": { "value": 15.75 } }
             }
         });
 
@@ -1464,6 +1869,30 @@ mod tests {
             Some("https://cdn.discordapp.com/quests/12345/tile.png")
         );
         assert_eq!(items[0].reward_label.as_deref(), Some("200 Orbs"));
+    }
+
+    #[test]
+    fn truncates_multibyte_raw_progress_without_panicking() {
+        let multibyte = "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}".repeat(120);
+        let q = json!({
+            "id": "utf8-test",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "messages": { "quest_name": "UTF8 Quest" },
+                "task_config_v2": { "tasks": { "WATCH_VIDEO": { "target": 30 } } }
+            },
+            "user_status": {
+                "enrolled_at": "2026-12-01T00:00:00+00:00",
+                "progress": { "note": multibyte, "WATCH_VIDEO": { "value": 5.9 } }
+            }
+        });
+        let items = parse_and_merge_quests(vec![q], vec![]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].done, 5);
+        assert!(items[0]
+            .raw_progress
+            .as_deref()
+            .is_some_and(|s| s.ends_with("...")));
     }
 
     #[test]
@@ -1485,6 +1914,25 @@ mod tests {
         let items = parse_and_merge_quests(vec![q], vec![]);
         assert_eq!(items[0].status, QuestStatus::Completed);
         assert!(items[0].can_claim());
+    }
+
+    #[test]
+    fn console_only_quest_is_not_marked_runnable() {
+        let q = json!({
+            "id": "xbox-1",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "messages": { "quest_name": "Xbox Quest" },
+                "task_config_v2": { "tasks": { "PLAY_ON_XBOX": { "target": 900 } } }
+            },
+            "user_status": {
+                "enrolled_at": "2026-12-01T00:00:00+00:00"
+            }
+        });
+        let items = parse_and_merge_quests(vec![q], vec![]);
+        assert_eq!(items[0].kind(), QuestKind::Game);
+        assert!(!items[0].is_runnable());
+        assert_eq!(items[0].non_runnable_hint(), "Complete on Console");
     }
 
     #[test]
@@ -1537,7 +1985,33 @@ mod tests {
     }
 
     #[test]
-    fn filters_hides_expired_and_sorts_correctly() {
+    fn compute_video_step_respects_server_drift_cap_and_skew() {
+        assert_eq!(compute_video_step(10, 60, 2, 0, 7, false), None);
+        assert_eq!(compute_video_step(8, 60, 4, 0, 7, false), Some(4));
+        assert_eq!(compute_video_step(8, 60, 10, 5, 7, true), Some(2));
+        assert_eq!(compute_video_step(8, 60, 5, 5, 7, true), None);
+    }
+
+    #[test]
+    fn disambiguates_multiple_accounts_per_client() {
+        let t1 = format!("{}.a.b", B64.encode("110334260415161111"));
+        let t2 = format!("{}.c.d", B64.encode("110334260415162222"));
+        let res = disambiguate_detected_tokens(vec![
+            DetectedToken {
+                label: "Discord".into(),
+                token: t1,
+            },
+            DetectedToken {
+                label: "Discord".into(),
+                token: t2,
+            },
+        ]);
+        assert_eq!(res[0].label, "Discord (..1111)");
+        assert_eq!(res[1].label, "Discord (..2222)");
+    }
+
+    #[test]
+    fn filters_hides_expired_and_counts_tabs_consistently() {
         let quests = vec![
             QuestItem {
                 id: "1".into(),
@@ -1548,7 +2022,7 @@ mod tests {
                 task: "PLAY_ON_DESKTOP".into(),
                 done: 900,
                 needed: 900,
-                app_id: None,
+                app_id: Some("10".into()),
                 image_url: None,
                 reward_label: None,
                 game_title: None,
@@ -1583,9 +2057,9 @@ mod tests {
                 status: QuestStatus::Expired,
                 claimed: false,
                 is_new: false,
-                task: "PLAY_ON_DESKTOP".into(),
+                task: "WATCH_VIDEO".into(),
                 done: 0,
-                needed: 900,
+                needed: 60,
                 app_id: None,
                 image_url: None,
                 reward_label: None,
@@ -1597,6 +2071,15 @@ mod tests {
                 raw_progress: None,
             },
         ];
+
+        let counts_hidden = compute_tab_counts(&quests, true);
+        assert_eq!(counts_hidden.all, 2);
+        assert_eq!(counts_hidden.video, 1);
+        assert_eq!(counts_hidden.runnable, 1);
+
+        let counts_shown = compute_tab_counts(&quests, false);
+        assert_eq!(counts_shown.all, 3);
+        assert_eq!(counts_shown.video, 2);
 
         let without_expired = filter_and_sort_indices(
             &quests,

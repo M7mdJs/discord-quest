@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -17,7 +20,15 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build
+          files: target/release/discord-quest.exe
+          prerelease: true
+          make_latest: true
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: discord-quest-win-x64
           path: target/release/discord-quest.exe
