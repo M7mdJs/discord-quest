@@ -845,6 +845,17 @@ fn quest_card(
                                     game.clone(),
                                     format!(" activity milestones in Discord and {win}."),
                                 )
+                            } else if q.is_console_only() {
+                                let dur = minutes_label(q.needed);
+                                let win = match q.reward_label.as_deref() {
+                                    Some(r) => format!("win {r}"),
+                                    None => "claim the reward".to_string(),
+                                };
+                                (
+                                    "Play ".to_string(),
+                                    game.clone(),
+                                    format!(" on linked Xbox/PlayStation for {dur} and {win}."),
+                                )
                             } else {
                                 quest_blurb(kind, &game, q.needed, q.reward_label.as_deref())
                             };

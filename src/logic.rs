@@ -26,6 +26,7 @@ const SUPPORTED_TASKS: &[&str] = &[
     "WATCH_VIDEO",
     "WATCH_VIDEO_ON_MOBILE",
     "PLAY_ON_DESKTOP",
+    "PLAY_ON_DESKTOP_V2",
     "STREAM_ON_DESKTOP",
     "PLAY_ACTIVITY",
 ];
@@ -242,8 +243,16 @@ impl QuestItem {
         self.status == QuestStatus::Accepted
             && matches!(
                 self.task.as_str(),
-                "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" | "PLAY_ON_DESKTOP" | "PLAY_ACTIVITY"
+                "WATCH_VIDEO"
+                    | "WATCH_VIDEO_ON_MOBILE"
+                    | "PLAY_ON_DESKTOP"
+                    | "PLAY_ON_DESKTOP_V2"
+                    | "PLAY_ACTIVITY"
             )
+    }
+
+    pub fn is_console_only(&self) -> bool {
+        matches!(self.task.as_str(), "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION")
     }
 
     pub fn non_runnable_hint(&self) -> &'static str {
@@ -1515,7 +1524,8 @@ fn run_single_quest(
             }
             true
         }
-        "PLAY_ON_DESKTOP" => {
+        "PLAY_ON_DESKTOP" | "PLAY_ON_DESKTOP_V2" => {
+            let task_key = quest.task.as_str();
             let Some(app_id) = quest
                 .app_id
                 .as_deref()
@@ -1526,7 +1536,7 @@ fn run_single_quest(
                     tx,
                     notify,
                     BgEvent::Error(format!(
-                        "{}: missing application_id for PLAY_ON_DESKTOP quest.",
+                        "{}: missing application_id for {task_key} quest.",
                         quest.name
                     )),
                 );
@@ -1544,7 +1554,8 @@ fn run_single_quest(
                 {
                     Ok(r) if r.status().is_success() => {
                         if let Ok(v) = r.json::<Value>() {
-                            if let Some(val) = json_i64(&v["progress"]["PLAY_ON_DESKTOP"]["value"])
+                            if let Some(val) = json_i64(&v["progress"][task_key]["value"])
+                                .or_else(|| json_i64(&v["progress"]["PLAY_ON_DESKTOP"]["value"]))
                                 .or_else(|| json_i64(&v["stream_progress_seconds"]))
                             {
                                 done = val;
@@ -1931,8 +1942,35 @@ mod tests {
         });
         let items = parse_and_merge_quests(vec![q], vec![]);
         assert_eq!(items[0].kind(), QuestKind::Game);
+        assert!(items[0].is_console_only());
         assert!(!items[0].is_runnable());
         assert_eq!(items[0].non_runnable_hint(), "Complete on Console");
+    }
+
+    #[test]
+    fn prefers_play_on_desktop_v2_over_console_tasks() {
+        let q = json!({
+            "id": "multi-1",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "application": { "id": "123456789" },
+                "messages": { "quest_name": "Multiplatform Quest" },
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ON_PLAYSTATION": { "target": 900 },
+                        "PLAY_ON_XBOX": { "target": 900 },
+                        "PLAY_ON_DESKTOP_V2": { "target": 900 }
+                    }
+                }
+            },
+            "user_status": {
+                "enrolled_at": "2026-12-01T00:00:00+00:00"
+            }
+        });
+        let items = parse_and_merge_quests(vec![q], vec![]);
+        assert_eq!(items[0].task, "PLAY_ON_DESKTOP_V2");
+        assert!(items[0].is_runnable());
+        assert!(!items[0].is_console_only());
     }
 
     #[test]
