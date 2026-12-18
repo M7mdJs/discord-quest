@@ -20,12 +20,24 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      - name: Prepare release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          $ver = if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.0.0' }
+          $sha = (git rev-parse --short HEAD).Trim()
+          $tag = "v$ver-build.${{ github.run_number }}-$sha"
+          $name = "v$ver (Build ${{ github.run_number }} - $sha)"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Latest Build
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
           files: target/release/discord-quest.exe
-          prerelease: true
+          generate_release_notes: true
+          prerelease: false
           make_latest: true
       - uses: actions/upload-artifact@v4
         continue-on-error: true

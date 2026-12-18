@@ -712,47 +712,47 @@ fn parse_single_quest(q: &Value) -> Option<QuestItem> {
         QuestStatus::Available
     };
 
-    let tc = q["config"]
-        .get("task_config_v2")
+    let task_maps: Vec<&serde_json::Map<String, Value>> = ["task_config", "task_config_v2"]
+        .into_iter()
+        .filter_map(|key| q["config"].get(key))
         .filter(|v| !v.is_null())
-        .or_else(|| q["config"].get("task_config").filter(|v| !v.is_null()));
+        .filter_map(|v| v["tasks"].as_object())
+        .collect();
 
     let mut task_name = String::from("UNKNOWN");
     let mut done = 0;
     let mut needed = 0;
     let mut app_id = None;
 
-    if let Some(tc_val) = tc {
-        if let Some(tasks) = tc_val["tasks"].as_object() {
-            for &t in SUPPORTED_TASKS {
-                if let Some(td) = tasks.get(t) {
-                    task_name = t.to_string();
-                    needed = json_i64(&td["target"]).unwrap_or(0);
-                    done = json_i64(&q["user_status"]["progress"][t]["value"])
-                        .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
-                        .unwrap_or(0);
-                    app_id = q["config"]["application"]["id"]
-                        .as_str()
-                        .or_else(|| td["applications"][0]["id"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string);
-                    break;
-                }
+    'search: for tasks in &task_maps {
+        for &t in SUPPORTED_TASKS {
+            if let Some(td) = tasks.get(t) {
+                task_name = t.to_string();
+                needed = json_i64(&td["target"]).unwrap_or(0);
+                done = json_i64(&q["user_status"]["progress"][t]["value"])
+                    .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
+                    .unwrap_or(0);
+                app_id = q["config"]["application"]["id"]
+                    .as_str()
+                    .or_else(|| td["applications"][0]["id"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                break 'search;
             }
-            if task_name == "UNKNOWN" {
-                if let Some((k, td)) = tasks.iter().next() {
-                    task_name = k.clone();
-                    needed = json_i64(&td["target"]).unwrap_or(0);
-                    done = json_i64(&q["user_status"]["progress"][k]["value"])
-                        .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
-                        .unwrap_or(0);
-                    app_id = q["config"]["application"]["id"]
-                        .as_str()
-                        .or_else(|| td["applications"][0]["id"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string);
-                }
-            }
+        }
+    }
+    if task_name == "UNKNOWN" {
+        if let Some((k, td)) = task_maps.iter().find_map(|tasks| tasks.iter().next()) {
+            task_name = k.clone();
+            needed = json_i64(&td["target"]).unwrap_or(0);
+            done = json_i64(&q["user_status"]["progress"][k]["value"])
+                .or_else(|| json_i64(&q["user_status"]["stream_progress_seconds"]))
+                .unwrap_or(0);
+            app_id = q["config"]["application"]["id"]
+                .as_str()
+                .or_else(|| td["applications"][0]["id"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
         }
     }
 
@@ -1969,6 +1969,31 @@ mod tests {
         });
         let items = parse_and_merge_quests(vec![q], vec![]);
         assert_eq!(items[0].task, "PLAY_ON_DESKTOP_V2");
+        assert!(items[0].is_runnable());
+        assert!(!items[0].is_console_only());
+    }
+
+    #[test]
+    fn checks_task_config_v1_when_v2_only_has_console_tasks() {
+        let q = json!({
+            "id": "v1-fallback-1",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "application": { "id": "987654321" },
+                "messages": { "quest_name": "Legacy Config Quest" },
+                "task_config": {
+                    "tasks": { "PLAY_ON_DESKTOP": { "target": 900 } }
+                },
+                "task_config_v2": {
+                    "tasks": { "PLAY_ON_PLAYSTATION": { "target": 900 } }
+                }
+            },
+            "user_status": {
+                "enrolled_at": "2026-12-01T00:00:00+00:00"
+            }
+        });
+        let items = parse_and_merge_quests(vec![q], vec![]);
+        assert_eq!(items[0].task, "PLAY_ON_DESKTOP");
         assert!(items[0].is_runnable());
         assert!(!items[0].is_console_only());
     }
